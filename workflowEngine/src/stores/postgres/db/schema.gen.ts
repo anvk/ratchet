@@ -31,6 +31,7 @@ export type WorkflowRunStatus = "failed" | "queued" | "running" | "succeeded";
 
 export interface Events {
   at: Generated<Timestamp>;
+  attempt: number | null;
   detail: Json | null;
   id: Generated<Int8>;
   run_id: string;
@@ -40,9 +41,12 @@ export interface Events {
 }
 
 export interface StepRuns {
+  attempt: Generated<number>;
   error: string | null;
   finished_at: Timestamp | null;
   id: Generated<string>;
+  lease_expires_at: Timestamp | null;
+  lease_ms: number | null;
   name: string;
   output: Json | null;
   position: number;

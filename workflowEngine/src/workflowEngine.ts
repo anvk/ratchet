@@ -10,6 +10,7 @@ import type {
 import { UnknownWorkflowError } from "./workflowEngine.errors.ts";
 import { advance } from "./workflowEngine.replay.ts";
 import { assertUnique } from "./workflowEngine.utils.ts";
+import { runOrchestrator } from "./workflowEngine.orchestrator.ts";
 import { runWorker } from "./workflowEngine.worker.ts";
 
 /** Checks that a workflow is well formed and returns it, typing ctx.input in its code. */
@@ -64,7 +65,7 @@ export function createWorkflowEngine({
     return advance({ run: definition.run, runId, input, steps });
   };
 
-  /** Tracks a running worker, so close can wait for it to stop. */
+  /** Tracks a running worker or orchestrator, so close can wait for it to stop. */
   async function track(loop: Promise<void>) {
     loops.add(loop);
     try {
@@ -74,7 +75,7 @@ export function createWorkflowEngine({
     }
   }
 
-  /** Waits for running workers, giving up after closeTimeoutMs. */
+  /** Waits for running workers and orchestrators, giving up after closeTimeoutMs. */
   async function waitForLoops() {
     let timer: NodeJS.Timeout | undefined;
     const timedOut = new Promise<boolean>((resolve) => {
@@ -108,6 +109,7 @@ export function createWorkflowEngine({
           workerId,
         }),
       ),
+    runOrchestrator: () => track(runOrchestrator({ store, settings, stopSignal: stop.signal })),
     async close({ force = false } = {}) {
       stop.abort();
       if (!force) await waitForLoops();

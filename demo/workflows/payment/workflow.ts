@@ -16,12 +16,17 @@ export interface PaymentInput {
   forceOutcome?: Outcome;
   /** Multiplies waits and simulation size. 0 runs instantly. */
   timeScale?: number;
+  /**
+   * Makes the risk check's first attempt so heavy that its worker can't send
+   * heartbeats, so its lease expires and another worker redoes it.
+   */
+  overloadRisk?: boolean;
 }
 
-/** Builds the simulation for one step. */
+/** Builds the simulation for one attempt of one step. */
 function simulationFor({ step, input }: { step: StepRunContext; input: PaymentInput }) {
   return createSimulation({
-    key: `${step.runId}:${step.stepName}`,
+    key: `${step.runId}:${step.stepName}:${step.attempt}`,
     forceOutcome: input.forceOutcome,
     timeScale: input.timeScale,
   });
@@ -74,8 +79,18 @@ export default describeWorkflow<PaymentInput>({
         simulation: simulationFor({ step, input }),
       }),
     );
-    const risk = await ctx.step("score-risk", (step) =>
-      scoreRisk({ simulation: simulationFor({ step, input }) }),
+    const risk = await ctx.step(
+      "score-risk",
+      (step) =>
+        scoreRisk({
+          simulation: simulationFor({ step, input }),
+          // Only the first attempt, so the next one, on another worker, succeeds.
+          overloaded: input.overloadRisk === true && step.attempt === 1,
+        }),
+      // A risk check blocks its worker for 3 to 4.5 seconds, so no heartbeat
+      // can run until it ends. 10 seconds is twice the slowest normal check,
+      // and recovers a stuck one sooner than the engine's 30-second default.
+      { leaseMs: 10_000 },
     );
     await ctx.step("screen-sanctions", (step) =>
       screenSanctions({ simulation: simulationFor({ step, input }) }),

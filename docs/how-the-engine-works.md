@@ -46,7 +46,7 @@ defineWorkflow({
 `run` is ordinary code. It gets a `ctx` (the "context"):
 
 - `ctx.input`: what the run was started with, such as `{ forceOutcome: "clear" }`;
-- `ctx.step(name, fn)`: asks for a step, and waits for its result.
+- `ctx.step(name, fn, options)`: asks for a step, and waits for its result.
 
 Whatever a step's function returns becomes the step's **output**, and `ctx.step` hands it back, which is how `validate-account` knows the amount from `receive-payment`. If the step's function throws, the step **fails**, and `ctx.step` throws too. Whatever `run` returns is the **run's output**.
 
@@ -131,7 +131,7 @@ A worker (`workflowEngine.worker.ts`) is a loop that runs forever:
 ```
 loop:
   is there a marked run?  → run its code, save what it asked for
-  is there a ready step?  → run it, save the result
+  is there a ready step?  → run it, renewing its lease as it goes, save the result
   neither                 → sleep 250ms (pollMs), try again
 ```
 
@@ -165,32 +165,89 @@ FOR UPDATE SKIP LOCKED;
 - **`FOR UPDATE`** locks the row it finds: "I'm taking this one".
 - **`SKIP LOCKED`** tells the other workers: "if a row is locked, don't wait for it, just take the next one".
 
-So worker 1 gets step A, worker 2 skips A and gets step B, worker 3 gets C, all at the same moment with no waiting. Then, still in that transaction, the worker marks the step **`running`** and records its `worker_id`.
+So worker 1 gets step A, worker 2 skips A and gets step B, worker 3 gets C, all at the same moment with no waiting. Then, still in that transaction, the worker marks the step **`running`**, records its `worker_id`, and counts the claim as the step's next **attempt**.
 
 Marked runs are picked the same way, so two workers never run the same run's code at once.
 
 ---
 
-## 8. Running a step, and what happens next
+## 8. Leases and heartbeats: owning a step for a limited time
+
+The row lock from claiming only lasts for that one transaction. While the step's function runs, which can be seconds or minutes, nothing in the database is locked. So what stops the step being stuck for ever if its worker dies?
+
+A claim comes with a **lease**: "this step is yours until 12:00:30". It is the `lease_expires_at` column, set when the step is claimed, 30 seconds ahead by default (`leaseMs`).
+
+While the step runs, the worker sends a **heartbeat** every third of the lease (`extendLease`): "still here, push my deadline forward". A healthy worker never gets near its deadline, however long the step takes.
+
+A heartbeat only works if the worker still owns the step: the row must be `running`, for this worker, on this attempt. If it isn't, the heartbeat fails, and the worker fires the step's `abortSignal`, the step's cue to stop early if it can.
+
+A step can choose its own lease where the workflow asks for it:
+
+```ts
+await ctx.step("score-risk", () => scoreRisk(...), { leaseMs: 10_000 });
+```
+
+---
+
+## 9. The orchestrator: when a worker goes silent
+
+The orchestrator (`demo/workflows/orchestrator.ts`) is a separate process running a loop. Every second (`sweepIntervalMs`) it **sweeps**: it looks for `running` steps whose lease has expired, makes each one **`ready`** again, clears its worker, and writes a `step_lease_expired` event. The next worker that asks claims it as **attempt 2**.
+
+**A worker crashes:**
+
+```
+0s    worker-2 claims score-risk         attempt 1, lease until 10s
+3s    worker-2's machine dies            no more heartbeats
+10s   the lease expires
+≤11s  the orchestrator sweeps it         step_lease_expired, step_ready
+11s   worker-1 claims it                 attempt 2, with a fresh lease
+14s   worker-1 completes it              the payment carries on
+```
+
+Nobody had to notice the crash. The silence was enough.
+
+**A worker freezes:** JavaScript runs one thing at a time, and heartbeats are timers. A step doing heavy calculation, like `score-risk`'s simulation, blocks its worker, so **no heartbeat can run until the calculation ends**. From outside, busy and dead look the same. Try the **Risk check overloads its worker** preset: the first attempt of `score-risk` blocks for about 18 seconds, past its 10-second lease.
+
+```
+0s    worker-3 claims score-risk and starts an 18-second calculation
+10s   the lease expires: worker-3 is busy, not dead, but can't say so
+≤11s  the orchestrator sweeps it; worker-1 claims attempt 2, done in ~3s
+18s   worker-3 finishes and tries to save its result → refused
+```
+
+Why refused? Saving a result uses the same ownership check as a heartbeat: the step must be `running`, for this worker, on this attempt. By then it's on attempt 2, so worker-3's write matches nothing. JavaScript can't force a function to stop, so the `abortSignal` is only a request; the refused write is the guarantee.
+
+That's why `score-risk` sets `leaseMs: 10_000`: a normal risk check blocks for 3 to 4.5 seconds, so 10 seconds leaves room for that while still recovering a stuck one quickly.
+
+**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 12).
+
+The orchestrator never runs your code. It only moves steps back to `ready`.
+
+---
+
+## 10. Running a step, and what happens next
 
 The worker has a claimed step, `receive-payment`, but a step is just a name in a table. Where is its code? Inside your function, as the second argument of `ctx.step("receive-payment", fn)`.
 
-So the worker **replays the function until it asks for that step** (`locate` in `workflowEngine.replay.ts`) and takes the `fn` it was given there. Then it calls it. One of two things happens.
+So the worker **replays the function until it asks for that step** (`locate` in `workflowEngine.replay.ts`) and takes the `fn` it was given there. Then it calls it, renewing the lease while it runs. One of two things happens.
 
 **✅ It returned a value:** `completeStep`, in one transaction:
 
 1. locks the run;
-2. saves the output and marks the step **`succeeded`**;
-3. **advances the run**: replays the function, which now gets this output back and moves on to ask for `validate-account`, so that becomes **`ready`**;
-4. or, if the function returned, marks the run **`succeeded`** and saves what it returned;
-5. writes events (`step_succeeded`, `step_ready`, …).
+2. checks that this worker still owns the step (same worker, same attempt), and refuses the result if not;
+3. saves the output, marks the step **`succeeded`** and clears its lease;
+4. **advances the run**: replays the function, which now gets this output back and moves on to ask for `validate-account`, so that becomes **`ready`**;
+5. or, if the function returned, marks the run **`succeeded`** and saves what it returned;
+6. writes events (`step_succeeded`, `step_ready`, …).
 
-**❌ It threw an error:** `failStep`, in one transaction:
+**❌ It threw an error:** `failStep`, in one transaction, with the same ownership check:
 
 1. locks the run;
 2. saves the error message and marks the step **`failed`**;
 3. **advances the run**: replays the function, where `ctx.step` now throws a `StepFailedError`;
 4. if the function doesn't catch it, the function has thrown, so the run is marked **`failed`** with that message.
+
+A thrown error is a decision ("this is a sanctions match"), not a lost worker, so the step doesn't run again. Only an expired lease runs a step again.
 
 Here's the payment run with the "Sanctions match" preset:
 
@@ -204,9 +261,9 @@ screen-sanctions  ❌ failed: "Sanctions list match"
 
 `post-ledger` isn't in the list at all. The function never got that far, so the step was never asked for.
 
-**A function can catch a failure.** If `run` wraps a step in `try`/`catch`, step 4 doesn't happen: the function carries on and asks for whatever it wants next, such as a step that undoes earlier work. The run only fails if the function itself throws.
+**A function can catch a failure.** If `run` wraps a step in `try`/`catch`, point 4 doesn't happen: the function carries on and asks for whatever it wants next, such as a step that undoes earlier work. The run only fails if the function itself throws.
 
-**A run lasts exactly as long as its function.** When the function returns or throws, the run is over. Any step it asked for that hasn't finished becomes **`skipped`**.
+**A run lasts exactly as long as its function.** When the function returns or throws, the run is over. Any step it asked for that hasn't finished becomes **`skipped`**. One that was still running finds out at its next heartbeat, and its result is refused.
 
 **Why lock the run?** A function can ask for several steps together (`await Promise.all([ctx.step("a", …), ctx.step("b", …)])`), and two workers can finish them at the same moment. The lock makes them take turns. The second one replays with both results saved, so the step after them is asked for once, not twice.
 
@@ -214,7 +271,7 @@ screen-sanctions  ❌ failed: "Sanctions list match"
 
 ---
 
-## 9. Claim order: which step a worker picks next
+## 11. Claim order: which step a worker picks next
 
 When several steps are ready, which one does a worker take? That's the `claimOrder` setting (`demo/workflows/engine.ts`):
 
@@ -222,30 +279,30 @@ When several steps are ready, which one does a worker take? That's the `claimOrd
 - **`fair`:** take whichever step has waited longest. Runs take turns, so all 10 start and move forward together.
 - **`oldest-run-first`:** take a step from the oldest run, on any worker.
 
-Every step is still saved separately in all three modes. `sticky` is only a preference, so any other worker can continue the run.
+Every step is still saved separately in all three modes. `sticky` is only a preference, so if the worker dies, any other worker can continue the run.
 
 ---
 
-## 10. Idempotency keys: protecting against duplicates
+## 12. Idempotency keys: protecting against duplicates
 
 "Idempotent" means "doing it twice has the same effect as doing it once". There are two kinds of keys:
 
 - **Run key (chosen by the caller):** start a run with `idempotencyKey: "order-123"` twice, and the second call starts nothing and returns the first run's id. This protects against a double click or a repeated HTTP request.
-- **Step key (provided by the engine):** a step's function is given `idempotencyKey`, which is always `runId:stepName`. A step passes it to outside services, such as a payment provider, so if the same request ever arrives twice, the provider can say "I've already seen this one" instead of charging twice.
+- **Step key (provided by the engine):** a step's function is given `idempotencyKey`, which is always `runId:stepName`, the same on every attempt. A step passes it to outside services, such as a payment provider, so if the step runs again after a lost lease, the provider can say "I've already seen this one" instead of charging twice.
 
 ---
 
-## 11. Shutting down gracefully
+## 13. Shutting down gracefully
 
 When you press Ctrl+C on a worker (`closeOnSignals`):
 
 - **First Ctrl+C:** the worker stops claiming new steps but **finishes the step it's on**, then exits. Nothing is cut off mid-way.
-- **If that takes longer than `closeTimeoutMs`** (30s), it gives up waiting and exits anyway.
+- **If that takes longer than `closeTimeoutMs`** (30s), it gives up waiting and exits anyway. The step's lease then expires, and the orchestrator gives it to another worker.
 - **Second Ctrl+C:** exits immediately (forced).
 
 ---
 
-## 12. The store interface: why Postgres is swappable
+## 14. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -254,37 +311,40 @@ interface WorkflowStore {
   syncWorkflows(...)  startRun(...)
   advanceRun(...)     claimStep(...)
   completeStep(...)   failStep(...)
+  extendLease(...)    sweepExpiredLeases()
   close()
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same seven methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same nine methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
 ---
 
-## 13. The whole picture
+## 15. The whole picture
 
 ```
  Dashboard ──HTTP──▶ API ──startRun──▶ ┌──────────── Postgres ────────────┐
     ▲                 │                │ workflow_runs  step_runs  events │
     └─────reads───────┘                └──────────────────────────────────┘
-                                          ▲   advance / claim / complete / fail
-                               ┌──────────┼──────────┐
-                           worker-1   worker-2   worker-3
+                                          ▲   advance / claim / heartbeat / complete / fail
+                               ┌──────────┼──────────┬─────────────┐
+                           worker-1   worker-2   worker-3    orchestrator
+                                                             (sweeps expired leases)
 ```
 
 1. The **API** starts runs (through the engine) and reads tables for the dashboard.
 2. **Workers** run your code: the workflow function, to find out what it asks for next, and the steps it asks for.
-3. **Postgres** holds everything, so any process can stop and restart without losing saved progress.
+3. The **orchestrator** gives a step back when its worker goes silent.
+4. **Postgres** holds everything, so any process can die and restart without losing saved progress.
 
 ---
 
 ## What it doesn't handle
 
-- **A worker killed mid-step** (for example `kill -9`) leaves that step `running` forever. Nothing notices the worker is gone.
-- **No retries:** one temporary failure fails the step, and the run too unless the function catches it.
+- **No retries for errors:** a step that throws once has failed, and the run too unless the function catches it. Only a lost lease runs a step again.
+- **No limit on attempts:** a step that crashes its worker every time is handed to the next worker again and again.
 - **The diagram is a row.** The dashboard draws a run's steps in the order it asked for them, so steps asked for together look as if they ran one after another.
 
 These and the rest are listed in `workflowEngine/guarantees.md`.

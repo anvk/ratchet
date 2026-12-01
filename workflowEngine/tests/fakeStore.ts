@@ -9,15 +9,22 @@ export function fakeStore({
   workflow,
   step = workflow,
   claims = 1,
+  leaseMs = 30_000,
 }: {
   workflow: string;
   step?: string;
   claims?: number;
+  /** The lease each claim is given. A worker sends a heartbeat every third of it. */
+  leaseMs?: number;
 }) {
   const calls = {
     claims: 0,
     completed: 0,
     closed: 0,
+    /** How many times a worker asked whether it still owns its step. */
+    heartbeats: 0,
+    /** What the store answers to that. Set it to false to take the step away. */
+    owned: true,
     /** The output of each completeStep call, in order. */
     outputs: [] as unknown[],
     /** The error of each failStep call, in order. */
@@ -33,6 +40,8 @@ export function fakeStore({
       return {
         stepRunId: `step-run-${calls.claims}`,
         stepName: step,
+        attempt: 1,
+        leaseMs,
         workerId,
         runId: "run",
         workflow,
@@ -49,6 +58,11 @@ export function fakeStore({
       calls.failures.push(error);
       return { recorded: true };
     },
+    extendLease: async () => {
+      calls.heartbeats++;
+      return calls.owned;
+    },
+    sweepExpiredLeases: async () => 0,
     close: async () => {
       calls.closed++;
     },

@@ -1,4 +1,11 @@
-import { advanceAll, startWorkers, stopWorkers, store, waitForFinish } from "./harness.ts";
+import {
+  advanceAll,
+  defaults,
+  startWorkers,
+  stopWorkers,
+  store,
+  waitForFinish,
+} from "./harness.ts";
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -150,6 +157,7 @@ test("workers only work on workflows they know", async () => {
     workerId: "other-engine",
     workflows: [foreign],
     order: "fair",
+    defaults,
   });
   assert.equal(claim?.runId, runId);
 });
@@ -247,6 +255,7 @@ test("changing only a workflow's version makes a new version, which workers with
     workerId: "newer-deploy",
     workflows: [bumped],
     order: "fair",
+    defaults,
   });
   assert.equal(claim?.runId, runId);
   await db.deleteFrom("workflow_runs").where("id", "=", runId).execute();

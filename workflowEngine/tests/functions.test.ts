@@ -1,6 +1,7 @@
 import {
   advanceAll,
   advanceFor,
+  defaults,
   startWorkers,
   stopWorkers,
   store,
@@ -248,12 +249,18 @@ test("a workflow that stops asking for a step it asked for before fails the run"
 
   // The code changes under the run, without a new version.
   stepName = "second-name";
-  const claim = await store.claimStep({ workerId: "by-hand", workflows: [renamed], order: "fair" });
+  const claim = await store.claimStep({
+    workerId: "by-hand",
+    workflows: [renamed],
+    order: "fair",
+    defaults,
+  });
   assert.ok(claim);
   await store.completeStep({
     claim,
     output: "done",
     claimNext: false,
+    defaults,
     advance: advanceFor([renamed]),
   });
 
@@ -353,15 +360,24 @@ test("two workers never run the same run's code at once", async () => {
   await db.deleteFrom("workflow_runs").where("id", "=", runId).execute();
 });
 
-test("when a workflow returns, a step it started without waiting for is skipped, and its result refused", async () => {
+test("when a workflow returns, a step it started without waiting for is skipped, told, and its result refused", async () => {
   let release = () => {};
   const released = new Promise<void>((resolve) => (release = resolve));
+  let slowSignal: AbortSignal | undefined;
   const impatient = defineWorkflow({
     name: "fn-impatient",
     version: "1",
     async run(ctx) {
       // Asked for together, but only the quick one is waited for.
-      const slow = ctx.step("slow", () => released.then(() => "slow"));
+      // A short lease, so the worker running it asks often whether it still owns it.
+      const slow = ctx.step(
+        "slow",
+        (step) => {
+          slowSignal = step.abortSignal;
+          return released.then(() => "slow");
+        },
+        { leaseMs: 150 },
+      );
       const quick = await ctx.step("quick", () => "quick");
       void slow;
       return quick;
@@ -383,6 +399,10 @@ test("when a workflow returns, a step it started without waiting for is skipped,
     const steps = Object.fromEntries((await stepRows(runId)).map((step) => [step.name, step]));
     assert.equal(steps.quick.status, "succeeded");
     assert.equal(steps.slow.status, "skipped");
+
+    // Its worker's next heartbeat finds the step is no longer its own.
+    await sleep(300);
+    assert.equal(slowSignal?.aborted, true, "the step should be told its result won't be used");
 
     // Its late result is refused.
     release();

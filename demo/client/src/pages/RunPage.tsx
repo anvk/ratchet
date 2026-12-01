@@ -23,6 +23,8 @@ function StepDetail({ step }: { step: Step }) {
         <dd>
           <StepStatusBadge status={step.status} />
         </dd>
+        <dt>Attempt</dt>
+        <dd>{step.attempt || "–"}</dd>
         <dt>Worker</dt>
         <dd className="font-mono text-[13px]">{step.worker_id ?? "–"}</dd>
         <dt>Duration</dt>

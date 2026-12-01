@@ -4,6 +4,7 @@ import type {
   Decision,
   ReplayRequest,
   StepFunction,
+  StepOptions,
   WorkflowContext,
 } from "./workflowEngine.types.ts";
 
@@ -21,8 +22,8 @@ const never = <T>() => new Promise<T>(() => {});
 
 /**
  * Runs the function as far as it goes on what is saved. Returns every step it
- * asked for, in order, any name it used twice or left empty, and how it ended,
- * if it did. `onAsk` is called as each step is asked for, with its code.
+ * asked for, in order, with its settings, any name it used twice or left empty,
+ * and how it ended, if it did. `onAsk` is called as each step is asked for, with its code.
  */
 async function replay<Input>({
   request,
@@ -32,14 +33,14 @@ async function replay<Input>({
   onAsk?: (asked: { name: string; fn: StepFunction }) => void;
 }) {
   const { run, runId, input, steps } = request;
-  const asked = new Set<string>();
+  const asked = new Map<string, StepOptions>();
   const usedTwice = new Set<string>();
   let unnamed = false;
 
   const ctx: WorkflowContext<Input> = {
     runId,
     input,
-    step<Output>(name: string, fn: StepFunction<Output>) {
+    step<Output>(name: string, fn: StepFunction<Output>, options: StepOptions = {}) {
       // Both mistakes are reported once the function has gone as far as it
       // can, whatever it does with this promise, so catching can't hide them.
       if (typeof name !== "string" || name.trim() === "") {
@@ -50,7 +51,7 @@ async function replay<Input>({
         usedTwice.add(name);
         return never<Output>();
       }
-      asked.add(name);
+      asked.set(name, options);
       onAsk?.({ name, fn });
 
       // Own-property check: a step may be named like something every object has.
@@ -85,7 +86,15 @@ async function replay<Input>({
   // something that isn't saved.
   await nextTurn();
 
-  return { asked: [...asked], usedTwice: [...usedTwice], unnamed, outcome };
+  return { asked, usedTwice: [...usedTwice], unnamed, outcome };
+}
+
+/** What is wrong with a step's settings, as messages. Empty if nothing is. */
+function problemsWith({ name, options }: { name: string; options: StepOptions }): string[] {
+  const { leaseMs } = options;
+  return leaseMs === undefined || (Number.isInteger(leaseMs) && leaseMs > 0)
+    ? []
+    : [`Step ${name} needs a whole, positive leaseMs`];
 }
 
 /**
@@ -101,7 +110,8 @@ async function replay<Input>({
  * - The function may only wait on `ctx`. One that is waiting while everything
  *   it asked for is saved is waiting on something a replay can't see.
  *
- * A step with no name, or a name used twice, fails the run too.
+ * A step with no name, a name used twice, or settings that make no sense
+ * fails the run too.
  */
 export async function advance<Input>(request: ReplayRequest<Input>): Promise<Decision> {
   const { asked, usedTwice, unnamed, outcome } = await replay({ request });
@@ -115,7 +125,10 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
     };
   }
 
-  const notAskedAgain = Object.keys(steps).filter((name) => !asked.includes(name));
+  const invalid = [...asked].flatMap(([name, options]) => problemsWith({ name, options }));
+  if (invalid.length > 0) return { kind: "failed", error: invalid.join("; ") };
+
+  const notAskedAgain = Object.keys(steps).filter((name) => !asked.has(name));
   if (notAskedAgain.length > 0) {
     return {
       kind: "failed",
@@ -135,7 +148,7 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
     };
   }
 
-  const unfinished = asked.filter(
+  const unfinished = [...asked.keys()].filter(
     (name) => !Object.hasOwn(steps, name) || steps[name].status === "open",
   );
   if (unfinished.length === 0) {
@@ -143,7 +156,9 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
   }
   return {
     kind: "parked",
-    requested: unfinished.filter((name) => !Object.hasOwn(steps, name)),
+    requested: unfinished
+      .filter((name) => !Object.hasOwn(steps, name))
+      .map((name) => ({ name, options: asked.get(name)! })),
     waitingOn: unfinished,
   };
 }

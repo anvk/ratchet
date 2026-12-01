@@ -49,7 +49,11 @@ test("a function parks on the first step it has no result for", async () => {
     }),
   );
 
-  assert.deepEqual(decision, { kind: "parked", requested: ["first"], waitingOn: ["first"] });
+  assert.deepEqual(decision, {
+    kind: "parked",
+    requested: [{ name: "first", options: {} }],
+    waitingOn: ["first"],
+  });
 });
 
 test("saved steps hand back their outputs without running, and the function goes on", async () => {
@@ -61,12 +65,12 @@ test("saved steps hand back their outputs without running, and the function goes
 
   assert.deepEqual(await advance(requestFor(run, { first: succeeded(1) })), {
     kind: "parked",
-    requested: ["second"],
+    requested: [{ name: "second", options: {} }],
     waitingOn: ["second"],
   });
   assert.deepEqual(await advance(requestFor(run, { first: succeeded(1), second: succeeded(2) })), {
     kind: "parked",
-    requested: ["third"],
+    requested: [{ name: "third", options: {} }],
     waitingOn: ["third"],
   });
   assert.deepEqual(
@@ -96,7 +100,10 @@ test("steps asked for together are requested together, and the function goes on 
 
   assert.deepEqual(await advance(requestFor(run)), {
     kind: "parked",
-    requested: ["left", "right"],
+    requested: [
+      { name: "left", options: {} },
+      { name: "right", options: {} },
+    ],
     waitingOn: ["left", "right"],
   });
   // One of the two has finished: nothing new to do.
@@ -107,7 +114,7 @@ test("steps asked for together are requested together, and the function goes on 
   });
   assert.deepEqual(
     await advance(requestFor(run, { left: succeeded("l"), right: succeeded("r") })),
-    { kind: "parked", requested: ["join"], waitingOn: ["join"] },
+    { kind: "parked", requested: [{ name: "join", options: {} }], waitingOn: ["join"] },
   );
 });
 
@@ -140,7 +147,7 @@ test("a function can catch a step's failure and carry on", async () => {
 
   assert.deepEqual(await advance(requestFor(run, { charge: failed("card declined") })), {
     kind: "parked",
-    requested: ["refund"],
+    requested: [{ name: "refund", options: {} }],
     waitingOn: ["refund"],
   });
   assert.ok(caught instanceof StepFailedError);
@@ -222,6 +229,38 @@ test("a step without a name fails the run", async () => {
   }
 });
 
+test("a step is requested with the settings the function gave it", async () => {
+  const decision = await advance(
+    requestFor(async (ctx) =>
+      Promise.all([
+        ctx.step("plain", mustNotRun),
+        ctx.step("leased", mustNotRun, { leaseMs: 500 }),
+      ]),
+    ),
+  );
+
+  assert.deepEqual(decision, {
+    kind: "parked",
+    requested: [
+      { name: "plain", options: {} },
+      { name: "leased", options: { leaseMs: 500 } },
+    ],
+    waitingOn: ["plain", "leased"],
+  });
+});
+
+test("a step with settings that make no sense fails the run", async () => {
+  for (const leaseMs of [0, -5, 1.5]) {
+    const decision = await advance(
+      requestFor(async (ctx) => ctx.step("only", mustNotRun, { leaseMs })),
+    );
+    assert.deepEqual(decision, {
+      kind: "failed",
+      error: "Step only needs a whole, positive leaseMs",
+    });
+  }
+});
+
 test("a function that doesn't ask again for a saved step fails the run", async () => {
   // The run saved "old-name"; the code now calls the step something else.
   const decision = await advance(
@@ -247,7 +286,7 @@ test("a function whose path depends on which step finished first is caught", asy
   const first = await advance(requestFor(run, { fast: open, slow: succeeded("slow") }));
   assert.deepEqual(first, {
     kind: "parked",
-    requested: ["after-slow"],
+    requested: [{ name: "after-slow", options: {} }],
     waitingOn: ["fast", "after-slow"],
   });
 
@@ -283,7 +322,7 @@ test("a step may be named like something every object has", async () => {
 
   assert.deepEqual(await advance(requestFor(run)), {
     kind: "parked",
-    requested: ["toString"],
+    requested: [{ name: "toString", options: {} }],
     waitingOn: ["toString"],
   });
   assert.deepEqual(await advance(requestFor(run, { toString: succeeded("ok") })), {

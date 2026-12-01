@@ -30,4 +30,12 @@ export const DEFAULT_ENGINE_SETTINGS: WorkflowEngineSettings = {
   closeTimeoutMs: 30_000,
   /** A run stays on one worker from start to finish. */
   claimOrder: "sticky",
+  /**
+   * A worker that goes 30s without a heartbeat loses its step. Long enough for
+   * a busy event loop or a slow database to recover, short enough that a
+   * crashed worker's step is picked up within a minute.
+   */
+  leaseMs: 30_000,
+  /** Expired leases are swept every second, so a lost step waits at most a second longer. */
+  sweepIntervalMs: 1000,
 };

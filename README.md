@@ -10,8 +10,8 @@ pnpm install
 pnpm dev
 ```
 
-`pnpm dev` starts the demo: Postgres, the API, three workers and the
-dashboard. Open the demo's dashboard at <http://localhost:5173>, pick a
+`pnpm dev` starts the demo: Postgres, the API, the orchestrator, three workers
+and the dashboard. Open the demo's dashboard at <http://localhost:5173>, pick a
 workflow and press **Start run**.
 
 How the engine works is explained in
@@ -36,18 +36,18 @@ running; none of it is needed to use the engine.
 
 **The engine**
 
-| Path              | What's there                                                                                                                                                            |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workflowEngine/` | Replaying workflow functions, workers, the registry, and the `WorkflowStore` interface, with Postgres in `src/stores/postgres/`. What it promises is in `guarantees.md` |
-| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers                                                                                         |
+| Path              | What's there                                                                                                                                                                                      |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workflowEngine/` | Replaying workflow functions, workers, the orchestrator, leases, the registry, and the `WorkflowStore` interface, with Postgres in `src/stores/postgres/`. What it promises is in `guarantees.md` |
+| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers                                                                                                                   |
 
 **Demo only**
 
-| Path              | What's there                                                                                             |
-| ----------------- | -------------------------------------------------------------------------------------------------------- |
-| `demo/workflows/` | Fake payment and greeting workflows, and the processes that run them (`api.ts`, `worker.ts`)             |
-| `demo/api/`       | HTTP API for the dashboard. Reads the engine's tables directly and makes every change through the engine |
-| `demo/client/`    | The dashboard: runs list, live step diagram and event log, driven only by the HTTP API                   |
+| Path              | What's there                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------------- |
+| `demo/workflows/` | Fake payment and greeting workflows, and the processes that run them (`api.ts`, `worker.ts`, `orchestrator.ts`) |
+| `demo/api/`       | HTTP API for the dashboard. Reads the engine's tables directly and makes every change through the engine        |
+| `demo/client/`    | The dashboard: runs list, live step diagram and event log, driven only by the HTTP API                          |
 
 ## Use the engine
 
@@ -56,7 +56,7 @@ running; none of it is needed to use the engine.
 A workflow is code: an async function that asks for **steps** and returns the
 run's output. A step is a named piece of work, such as a call to another
 service. The engine saves each step's result, so a step that has finished
-never runs again.
+never runs again, and gives a step to another worker if its worker dies.
 
 ```ts
 // stockReport.ts
@@ -72,7 +72,8 @@ export default defineWorkflow<StockReportInput>({
   async run(ctx) {
     const { ticker } = ctx.input;
 
-    const prices = await ctx.step("fetch-prices", () => fetchPrices(ticker));
+    // A slow call that can't send heartbeats gets a longer lease than the default.
+    const prices = await ctx.step("fetch-prices", () => fetchPrices(ticker), { leaseMs: 60_000 });
 
     // Ordinary code decides what happens next.
     if (prices.length === 0) return { ticker, report: null };
@@ -91,10 +92,16 @@ export default defineWorkflow<StockReportInput>({
 });
 ```
 
-`ctx.step(name, fn)` asks for a step and waits for its result.
+`ctx.step(name, fn, options)` asks for a step and waits for its result.
 
-- **`fn`** does the work. It gets the run's id, the step's name and an
-  `idempotencyKey` that is always the same for this step of this run.
+- **`fn`** does the work. It gets the step's `attempt`, an `idempotencyKey`
+  that is the same on every attempt, and an `abortSignal` that fires when the
+  result won't be used.
+- **`options`** has one setting, the step's own `leaseMs`, which falls back to
+  the engine's.
+- **A step can run more than once.** If its worker stops sending heartbeats,
+  the step is given to another worker as the next attempt. So a step must be
+  safe to repeat: pass its `idempotencyKey` to anything with side effects.
 - **A step that fails throws** a `StepFailedError` where the workflow asked for
   it. Catch it to carry on, for example to undo earlier steps. If you don't,
   the run fails.
@@ -144,7 +151,7 @@ export const engine = createWorkflowEngine({
 });
 ```
 
-### Run two kinds of process
+### Run three kinds of process
 
 They only share the database, so each can run as its own process or
 container.
@@ -181,17 +188,35 @@ await engine.runWorker();
 await engine.close();
 ```
 
-Workers don't call `sync()`.
+**One orchestrator**, which must be running: it is the only process that
+recovers lost steps. It gives a step to another worker when its worker stops
+sending heartbeats, for example because it crashed.
+
+```ts
+// orchestrator.ts
+import { closeOnSignals } from "@ratchet/engine";
+import { engine } from "./engine.ts";
+
+closeOnSignals(engine);
+await engine.runOrchestrator();
+await engine.close();
+```
+
+Workers and the orchestrator don't call `sync()`.
 
 ### Running in containers
 
-- Build both from one image and choose the entry file with the command, so
+- Build all three from one image and choose the entry file with the command, so
   every process runs the same code.
 - Each worker needs a unique id. It defaults to `hostname-pid`, which is
   unique as long as each container has its own hostname, or pass
   `runWorker({ workerId })`.
 - Keep `closeTimeoutMs` below the time your platform waits between SIGTERM and
-  killing the process, so a worker can finish the step it is on.
+  killing the process, so a worker can finish the step it is on. A worker
+  killed mid-step loses nothing: the orchestrator gives the step to another
+  worker once its lease expires.
+- A second orchestrator is safe: a lease is swept once, whichever of them gets
+  there first.
 - Each process keeps up to 10 Postgres connections. Keep processes × 10 under
   Postgres's `max_connections`.
 

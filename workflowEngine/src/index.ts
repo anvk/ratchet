@@ -7,13 +7,16 @@ export {
 } from "./workflowEngine.constants.ts";
 export type {
   AdvanceRun,
+  AskedStep,
   Claim,
   ClaimOrder,
   Decision,
   Registry,
   ReplayRequest,
   SavedStep,
+  StepDefaults,
   StepFunction,
+  StepOptions,
   StepRunContext,
   WorkflowContext,
   WorkflowDefinition,
