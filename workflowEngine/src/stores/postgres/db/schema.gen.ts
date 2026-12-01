@@ -5,8 +5,6 @@
 
 import type { ColumnType } from "kysely";
 
-export type FailureReason = "attempts_exhausted" | "cancelled" | "lost_worker" | "non_retryable" | "unknown_step";
-
 export type Generated<T> = T extends ColumnType<infer S, infer I, infer U>
   ? ColumnType<S, I | undefined, U>
   : ColumnType<T, T | undefined, T>;
@@ -25,15 +23,14 @@ export type JsonPrimitive = boolean | number | string | null;
 
 export type JsonValue = JsonArray | JsonObject | JsonPrimitive;
 
-export type StepRunStatus = "failed" | "pending" | "ready" | "running" | "skipped" | "succeeded";
+export type StepRunStatus = "failed" | "ready" | "running" | "skipped" | "succeeded";
 
 export type Timestamp = ColumnType<Date, Date | string, Date | string>;
 
-export type WorkflowRunStatus = "cancelled" | "failed" | "queued" | "running" | "succeeded";
+export type WorkflowRunStatus = "failed" | "queued" | "running" | "succeeded";
 
 export interface Events {
   at: Generated<Timestamp>;
-  attempt: number | null;
   detail: Json | null;
   id: Generated<Int8>;
   run_id: string;
@@ -42,69 +39,29 @@ export interface Events {
   worker_id: string | null;
 }
 
-export interface Outbox {
-  created_at: Generated<Timestamp>;
-  id: Generated<Int8>;
-  publish_at: Generated<Timestamp>;
-  run_id: string | null;
-  type: string;
-}
-
-export interface Schedules {
-  created_at: Generated<Timestamp>;
-  cron: string | null;
-  id: Generated<string>;
-  input: Generated<Json>;
-  last_fired_at: Timestamp | null;
-  name: string;
-  next_fire_at: Timestamp | null;
-  paused_at: Timestamp | null;
-  workflow: string;
-}
-
 export interface StepRuns {
-  attempt: Generated<number>;
   error: string | null;
-  failure_reason: FailureReason | null;
   finished_at: Timestamp | null;
   id: Generated<string>;
-  lease_expires_at: Timestamp | null;
   name: string;
-  needs: Generated<string[]>;
   output: Json | null;
   position: number;
-  prior_attempts: Generated<number>;
-  ready_at: Timestamp | null;
+  ready_at: Generated<Timestamp>;
   run_id: string;
   started_at: Timestamp | null;
   status: Generated<StepRunStatus>;
-  step_id: string | null;
   worker_id: string | null;
 }
 
-export interface Steps {
-  backoff_ms: number | null;
-  id: Generated<string>;
-  lease_ms: number | null;
-  max_attempts: number | null;
-  name: string;
-  needs: Generated<string[]>;
-  position: number;
-  workflow_id: string;
-}
-
 export interface WorkflowRuns {
-  admitted_at: Timestamp | null;
-  concurrency_key: string | null;
-  concurrency_limit: number | null;
+  advance_at: Timestamp | null;
   created_at: Generated<Timestamp>;
-  failure_reason: FailureReason | null;
+  error: string | null;
   finished_at: Timestamp | null;
   id: Generated<string>;
   idempotency_key: string | null;
   input: Generated<Json>;
-  schedule_id: string | null;
-  scheduled_for: Timestamp | null;
+  output: Json | null;
   started_at: Timestamp | null;
   status: Generated<WorkflowRunStatus>;
   workflow_id: string;
@@ -115,16 +72,12 @@ export interface Workflows {
   created_at: Generated<Timestamp>;
   id: Generated<string>;
   name: string;
-  plan_hash: string;
   version: string;
 }
 
 export interface DB {
   events: Events;
-  outbox: Outbox;
-  schedules: Schedules;
   step_runs: StepRuns;
-  steps: Steps;
   workflow_runs: WorkflowRuns;
   workflows: Workflows;
 }

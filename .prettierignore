@@ -1,8 +1,3 @@
 pnpm-lock.yaml
 dist
 **/*.gen.*
-# Written in the same style as each other; v1 is kept exactly as originally written.
-docs/old/how-the-engine-works-v1.md
-docs/old/how-the-engine-works-v2.md
-docs/old/how-the-engine-works-v3.md
-docs/old/how-the-engine-works-v4.md

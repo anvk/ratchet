@@ -1,34 +1,27 @@
 export {
   DEFAULT_ENGINE_SETTINGS,
   FINISHED_RUN_STATUSES,
-  REDRIVABLE_FAILURE_REASONS,
   WORKFLOW_RUN_STATUSES,
-  type FailureReason,
   type StepRunStatus,
   type WorkflowRunStatus,
 } from "./workflowEngine.constants.ts";
 export type {
+  AdvanceRun,
   Claim,
   ClaimOrder,
-  EngineMessage,
-  FinalFailure,
-  MessageBroker,
+  Decision,
   Registry,
-  ScheduledRun,
-  StepDefaults,
-  StepContext,
-  StepDefinition,
-  WorkflowConcurrency,
+  ReplayRequest,
+  SavedStep,
+  StepFunction,
+  StepRunContext,
+  WorkflowContext,
   WorkflowDefinition,
   WorkflowEngine,
   WorkflowEngineSettings,
+  WorkflowFunction,
   WorkflowStore,
 } from "./workflowEngine.types.ts";
+export { advance, locate } from "./workflowEngine.replay.ts";
 export { closeOnSignals, createWorkflowEngine, defineWorkflow } from "./workflowEngine.ts";
-export {
-  InvalidScheduleError,
-  NonRetryableError,
-  UnknownWorkflowError,
-} from "./workflowEngine.errors.ts";
-export { canRedrive } from "./workflowEngine.utils.ts";
-export { createPollingMessageBroker } from "./messageBrokers/polling/polling.messageBroker.ts";
+export { StepFailedError, UnknownWorkflowError } from "./workflowEngine.errors.ts";

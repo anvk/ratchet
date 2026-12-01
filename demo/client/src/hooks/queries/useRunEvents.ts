@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { REFETCH_INTERVAL_MS } from "../../constants/polling";
 import { QUERY_KEYS } from "../../queryKeys";
-import { fetchEvents } from "../../services/workflows.service";
+import { api } from "../../services/api";
 
 /**
  * One run's history, refreshed on an interval while the run is going. Once it
@@ -18,7 +18,7 @@ export function useRunEvents({
 }) {
   return useQuery({
     queryKey: QUERY_KEYS.runs.events({ id, finished }),
-    queryFn: () => fetchEvents(id),
+    queryFn: () => api.runs.events(id),
     enabled,
     refetchInterval: finished ? false : REFETCH_INTERVAL_MS.runEvents,
   });

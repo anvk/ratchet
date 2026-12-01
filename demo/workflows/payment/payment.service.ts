@@ -9,22 +9,12 @@ import pg from "pg";
 
 export type Outcome = "clear" | "insufficient-funds" | "risk-declined" | "sanctions-match";
 
-/**
- * A decision against the payment, such as insufficient funds. Trying again
- * would give the same answer, unlike a timeout, which might pass.
- */
-export class PaymentDeclined extends Error {
-  override name = "PaymentDeclined";
-}
-
 /** Stands in for the outside world: how slow it is, and what it decides. */
 export interface Simulation {
   /** Force a result instead of leaving it to chance. */
   forceOutcome?: Outcome;
   /** Multiplies waits and simulation size. 0 runs instantly. */
   timeScale: number;
-  /** Ends waits early when it fires, like cancelling a network call. */
-  signal?: AbortSignal;
   /** A random-looking number in [min, max) that always repeats for the same label. */
   random(range: { label: string; min: number; max: number }): number;
 }
@@ -35,25 +25,19 @@ const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, allowExit
 
 pool.on("error", (err) => console.error("idle ledger connection error:", err.message));
 
-/**
- * Builds a Simulation whose numbers depend only on `key` and each label. Put
- * the attempt in the key so a call that fails once won't fail on every retry.
- */
+/** Builds a Simulation whose numbers depend only on `key` and each label. */
 export function createSimulation({
   key,
   forceOutcome,
   timeScale = 1,
-  signal,
 }: {
   key: string;
   forceOutcome?: Outcome;
   timeScale?: number;
-  signal?: AbortSignal;
 }): Simulation {
   return {
     forceOutcome,
     timeScale,
-    signal,
     random({ label, min, max }) {
       const digest = createHash("sha256").update(`${key}:${label}`).digest();
       return min + (digest.readUInt32BE(0) / 2 ** 32) * (max - min);
@@ -61,7 +45,7 @@ export function createSimulation({
   };
 }
 
-/** Waits for a random time in the range, like a slow network call. Throws if cancelled. */
+/** Waits for a random time in the range, like a slow network call. */
 function pause({
   simulation,
   minMs,
@@ -73,8 +57,6 @@ function pause({
 }) {
   return sleep(
     simulation.random({ label: "pause", min: minMs, max: maxMs }) * simulation.timeScale,
-    undefined,
-    { signal: simulation.signal },
   );
 }
 
@@ -113,19 +95,14 @@ function simulateRisk({
   return Math.round((breaches / paths) * 100);
 }
 
-/**
- * Accepts a payment request and fixes its amount and accounts. The sender is
- * `from`, or a default account if not given.
- */
+/** Accepts a payment request and fixes its amount and accounts. */
 export async function receivePayment({
   paymentId,
   amountCents,
-  from,
   simulation,
 }: {
   paymentId: string;
   amountCents?: number;
-  from?: string;
   simulation: Simulation;
 }) {
   await pause({ simulation, minMs: 500, maxMs: 1000 });
@@ -133,7 +110,7 @@ export async function receivePayment({
     paymentId,
     amountCents:
       amountCents ?? Math.round(simulation.random({ label: "amount", min: 1_000, max: 250_000 })),
-    from: from ?? "acct_sender",
+    from: "acct_sender",
     to: "acct_merchant",
   };
 }
@@ -152,23 +129,12 @@ export async function validateAccount({
   );
   const forced = simulation.forceOutcome;
   const insufficient = forced ? forced === "insufficient-funds" : amountCents > balanceCents;
-  if (insufficient) throw new PaymentDeclined("Insufficient funds");
+  if (insufficient) throw new Error("Insufficient funds");
   return { balanceCents };
 }
 
-/**
- * Scores the payment's risk, and throws if the score is above 85. 1 to 2
- * million paths take about 3 to 4.5 seconds of blocked event loop on an Apple
- * Silicon laptop. `overloaded` runs a fixed 8 million (about 18 seconds), like
- * an unusually heavy calculation.
- */
-export async function scoreRisk({
-  simulation,
-  overloaded = false,
-}: {
-  simulation: Simulation;
-  overloaded?: boolean;
-}) {
+/** Scores the payment's risk, and throws if the score is above 85. */
+export async function scoreRisk({ simulation }: { simulation: Simulation }) {
   await pause({ simulation, minMs: 200, maxMs: 500 });
   const forced = simulation.forceOutcome;
   const limitInSigmas =
@@ -180,77 +146,46 @@ export async function scoreRisk({
   const paths =
     simulation.timeScale === 0
       ? 200
-      : overloaded
-        ? 8_000_000
-        : Math.round(simulation.random({ label: "paths", min: 1_000_000, max: 2_000_000 }));
+      : Math.round(simulation.random({ label: "paths", min: 1_000_000, max: 2_000_000 }));
   const score = simulateRisk({
     paths,
     limitInSigmas,
     seed: Math.floor(simulation.random({ label: "simulation", min: 0, max: 2 ** 32 })),
   });
-  if (score > 85) throw new PaymentDeclined(`Risk score ${score}: declined`);
+  if (score > 85) throw new Error(`Risk score ${score}: declined`);
   return { score };
 }
 
-/**
- * Checks both parties against a fake sanctions list, and throws on a match.
- * The fake vendor is flaky: without a forced outcome, 15% of calls time out,
- * which is worth retrying. `timesOut` makes the vendor answer with a timeout
- * error straight away. `hangs` makes it never answer, until the caller's
- * signal fires.
- */
-export async function screenSanctions({
-  simulation,
-  timesOut = false,
-  hangs = false,
-}: {
-  simulation: Simulation;
-  timesOut?: boolean;
-  hangs?: boolean;
-}) {
+/** Checks both parties against a fake sanctions list, and throws on a match. */
+export async function screenSanctions({ simulation }: { simulation: Simulation }) {
   await pause({ simulation, minMs: 1000, maxMs: 4000 });
-  // 2 ** 31 - 1 ms is the longest delay a timer accepts. Aborting rejects it.
-  if (hangs) await sleep(2 ** 31 - 1, undefined, { signal: simulation.signal });
   const forced = simulation.forceOutcome;
-  const flaky = !forced && simulation.random({ label: "vendor", min: 0, max: 1 }) < 0.15;
-  if (timesOut || flaky) throw new Error("Sanctions vendor timed out");
   const match = forced
     ? forced === "sanctions-match"
     : simulation.random({ label: "sanctions", min: 0, max: 1 }) < 0.1;
-  if (match) throw new PaymentDeclined("Sanctions list match");
+  if (match) throw new Error("Sanctions list match");
   return { result: "clear" };
 }
 
-/**
- * Writes matching debit and credit entries. One statement, so they are atomic.
- * Safe to repeat: posting a payment that's already posted changes nothing, so a
- * retry can't charge twice.
- *
- * `responseTimesOut` makes the write succeed but then throw, like a ledger
- * service whose reply never arrives: the caller can't tell it worked.
- */
+/** Writes matching debit and credit entries. One statement, so they are atomic. */
 export async function postLedger({
   paymentId,
   from,
   to,
   amountCents,
   simulation,
-  responseTimesOut = false,
 }: {
   paymentId: string;
   from: string;
   to: string;
   amountCents: number;
   simulation: Simulation;
-  responseTimesOut?: boolean;
 }) {
   await pause({ simulation, minMs: 500, maxMs: 1000 });
   await pool.query(
     `INSERT INTO ledger_entries (payment_id, account, direction, amount_cents)
-     VALUES ($1, $2, 'debit', $4), ($1, $3, 'credit', $4)
-     ON CONFLICT (payment_id, direction) DO NOTHING`,
+     VALUES ($1, $2, 'debit', $4), ($1, $3, 'credit', $4)`,
     [paymentId, from, to, amountCents],
   );
-  if (responseTimesOut) throw new Error("Ledger response timed out");
   return { posted: true };
 }

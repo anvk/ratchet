@@ -6,7 +6,6 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   createWorkflowEngine,
-  createPollingMessageBroker,
   defineWorkflow,
   type WorkflowEngine,
   type WorkflowEngineSettings,
@@ -24,22 +23,17 @@ async function engineWithRunningStep(settings?: Partial<WorkflowEngineSettings>)
   const slow = defineWorkflow({
     name: "slow",
     version: "1",
-    steps: [
-      {
-        name: "slow",
-        async run() {
-          started();
-          await stepReleased;
-        },
-      },
-    ],
+    run: (ctx) =>
+      ctx.step("slow", async () => {
+        started();
+        await stepReleased;
+      }),
   });
 
   const engine: WorkflowEngine = createWorkflowEngine({
-    messageBroker: createPollingMessageBroker({ everyMs: 1 }),
     workflows: [slow],
     store,
-    settings: { timeoutMs: 60_000, ...settings },
+    settings: { pollMs: 1, ...settings },
   });
   const worker = engine.runWorker({ workerId: "worker" });
   await stepStarted;

@@ -1,27 +1,44 @@
 import { adminUrl, TEST_DATABASE, testDatabaseUrl } from "./test-env.ts";
 
-import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { sql } from "kysely";
 import pg from "pg";
 import {
+  advance,
   createWorkflowEngine,
-  createPollingMessageBroker,
   FINISHED_RUN_STATUSES,
+  type AdvanceRun,
+  type WorkflowDefinition,
 } from "../src/index.ts";
 import { createPostgresStore, db } from "../src/stores/postgres/index.ts";
-import { scheduledWorkflows, workflows } from "./fixtures/workflows.ts";
+import { workflows } from "./fixtures/workflows.ts";
 
 const WORKER = fileURLToPath(new URL("./fixtures/worker.ts", import.meta.url));
 const SCHEMA = fileURLToPath(new URL("../src/stores/postgres/schema.sql", import.meta.url));
 
 export const store = createPostgresStore();
 
+/**
+ * What an engine gives the store to run a workflow's code with, for tests that
+ * call the store by hand. Only knows the workflows it is given.
+ */
+export function advanceFor(definitions: WorkflowDefinition[]): AdvanceRun {
+  return ({ workflow, runId, input, steps }) => {
+    const definition = definitions.find((d) => d.name === workflow);
+    if (!definition) throw new Error(`No code for workflow ${workflow}`);
+    return advance({ run: definition.run, runId, input, steps });
+  };
+}
+
+/** Advances runs of these workflows by hand until none is marked, as an idle worker would. */
+export async function advanceAll(definitions: WorkflowDefinition[]) {
+  const advanceRun = advanceFor(definitions);
+  while (await store.advanceRun({ workflows: definitions, advance: advanceRun }));
+}
+
 const workers: ChildProcess[] = [];
-const workerIds = new Map<ChildProcess, string>();
 
 /** Recreates the test database from the Postgres store's schema.sql. */
 async function resetDatabase() {
@@ -40,27 +57,14 @@ async function resetDatabase() {
 /** Workers are real separate processes, so they compete the way they do in production. */
 export async function startWorkers(count: number) {
   await resetDatabase();
-  await createWorkflowEngine({
-    messageBroker: createPollingMessageBroker(),
-    workflows: [...workflows, ...scheduledWorkflows],
-    store,
-    settings: { timeoutMs: 60_000 },
-  }).sync();
+  await createWorkflowEngine({ workflows, store }).sync();
   for (let i = 1; i <= count; i++) {
     const worker = spawn(process.execPath, ["--import", "tsx", WORKER], {
       env: { ...process.env, WORKER_ID: `test-worker-${i}` },
       stdio: ["ignore", "ignore", "inherit"],
     });
     workers.push(worker);
-    workerIds.set(worker, `test-worker-${i}`);
   }
-}
-
-/** Sends a signal to one worker process, found by its WORKER_ID. */
-export function signalWorker(workerId: string, signal: NodeJS.Signals) {
-  const worker = workers.find((w) => workerIds.get(w) === workerId);
-  if (!worker) throw new Error(`No worker ${workerId}`);
-  worker.kill(signal);
 }
 
 /** Shuts down the workers and closes the database connection. */
@@ -93,23 +97,4 @@ export async function waitForFinish(runIds: string[], timeoutMs = 60_000) {
     await sleep(50);
   }
   throw new Error("Runs did not finish in time");
-}
-
-/** How many deadlocks Postgres has detected in the test database so far. */
-async function deadlockCount() {
-  const { rows } = await sql<{
-    deadlocks: string;
-  }>`SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()`.execute(db);
-  return Number(rows[0].deadlocks);
-}
-
-/**
- * Runs a race and asserts Postgres detected no deadlock during it. The counter
- * can lag a moment, so it is read again after a pause.
- */
-export async function withoutDeadlocks(race: () => Promise<void>) {
-  const before = await deadlockCount();
-  await race();
-  await sleep(1500);
-  assert.equal(await deadlockCount(), before, "Postgres detected a deadlock");
 }

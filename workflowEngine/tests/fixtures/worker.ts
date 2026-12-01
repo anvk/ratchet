@@ -1,17 +1,12 @@
-import {
-  closeOnSignals,
-  createPollingMessageBroker,
-  createWorkflowEngine,
-} from "../../src/index.ts";
+import { closeOnSignals, createWorkflowEngine } from "../../src/index.ts";
 import { createPostgresStore } from "../../src/stores/postgres/index.ts";
-import { scheduledWorkflows, workflows } from "./workflows.ts";
+import { workflows } from "./workflows.ts";
 
 const engine = createWorkflowEngine({
-  workflows: [...workflows, ...scheduledWorkflows],
+  workflows,
   store: createPostgresStore(),
-  // Most tests run no orchestrator to relay messages, so these workers ask on a timer.
-  messageBroker: createPollingMessageBroker({ everyMs: 5 }),
-  settings: { timeoutMs: 60_000 },
+  // Short, so tests don't spend their time waiting for a worker to look.
+  settings: { pollMs: 5 },
 });
 
 closeOnSignals(engine);

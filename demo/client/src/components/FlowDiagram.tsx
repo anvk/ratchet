@@ -1,37 +1,31 @@
 import { Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from "@xyflow/react";
 import type { Step } from "@ratchet/api/types";
-import { stepDepths } from "../utils/steps";
-import { STEP_STATUS_LABELS, type StepDisplayStatus } from "../constants/statuses";
-import { stepDisplayStatus } from "../utils/steps";
+import type { StepRunStatus } from "@ratchet/engine/constants";
+import { STEP_STATUS_LABELS } from "../constants/statuses";
 
-const ICONS: Record<StepDisplayStatus, string> = {
-  pending: "○",
+const ICONS: Record<StepRunStatus, string> = {
   ready: "○",
-  retrying: "↻",
   running: "◌",
   succeeded: "✓",
   failed: "✕",
   skipped: "–",
 };
 
-const COLORS: Record<StepDisplayStatus, string> = {
-  pending: "border-grey bg-grey-soft text-grey",
+const COLORS: Record<StepRunStatus, string> = {
   ready: "border-grey bg-grey-soft text-grey",
-  retrying: "border-amber bg-amber-soft text-amber",
   running: "border-blue bg-blue-soft text-blue animate-pulse-soft motion-reduce:animate-none",
   succeeded: "border-green bg-green-soft text-green",
   failed: "border-red bg-red-soft text-red",
   skipped: "border-grey border-dashed bg-grey-soft text-grey",
 };
 
-/** Space between columns and between cards stacked in one column, in pixels. */
+/** Space between one step's card and the next, in pixels. */
 const COLUMN_WIDTH = 260;
-const ROW_HEIGHT = 90;
 
 type StepNode = Node<{ step: Step; selected: boolean }, "step">;
 
 function StepCard({ data: { step, selected } }: NodeProps<StepNode>) {
-  const status = stepDisplayStatus(step);
+  const { status } = step;
   return (
     <div
       className={`w-52.5 cursor-pointer rounded-lg border-[1.5px] px-3 py-2.5 transition-colors duration-250 ${COLORS[status]} ${selected ? "outline-2 outline-offset-2 outline-accent" : ""}`}
@@ -47,8 +41,6 @@ function StepCard({ data: { step, selected } }: NodeProps<StepNode>) {
       <div className="mt-0.5 text-xs/normal">
         {STEP_STATUS_LABELS[status]}
         {step.worker_id ? ` · ${step.worker_id}` : ""}
-        {/* A step runs again after a retryable error or a lost lease. */}
-        {step.attempt > 1 ? ` · attempt ${step.attempt}` : ""}
       </div>
       <Handle type="source" position={Position.Right} isConnectable={false} />
     </div>
@@ -66,31 +58,22 @@ export function FlowDiagram({
   selectedStepName: string | null;
   onSelect: (name: string) => void;
 }) {
-  // One column per depth, so steps that can run side by side are stacked,
-  // centred on the same line as the steps before and after them.
-  const depths = stepDepths(steps);
-  const columns = new Map<number, Step[]>();
-  for (const step of steps) {
-    const depth = depths.get(step.name) ?? 0;
-    columns.set(depth, [...(columns.get(depth) ?? []), step]);
-  }
-  const nodes: StepNode[] = [...columns].flatMap(([depth, column]) =>
-    column.map((step, row) => ({
-      id: step.name,
-      type: "step",
-      position: { x: depth * COLUMN_WIDTH, y: (row - (column.length - 1) / 2) * ROW_HEIGHT },
-      data: { step, selected: step.name === selectedStepName },
-    })),
-  );
+  // The diagram shows the steps a run has asked for so far, in the order it
+  // asked, and grows as the run goes: a workflow is code, so its later steps
+  // aren't known until it asks for them.
+  const nodes: StepNode[] = steps.map((step, i) => ({
+    id: step.name,
+    type: "step",
+    position: { x: i * COLUMN_WIDTH, y: 0 },
+    data: { step, selected: step.name === selectedStepName },
+  }));
 
-  const edges: Edge[] = steps.flatMap((step) =>
-    step.needs.map((need) => ({
-      id: `${need}-${step.name}`,
-      source: need,
-      target: step.name,
-      animated: step.status === "running",
-    })),
-  );
+  const edges: Edge[] = steps.slice(1).map((step, i) => ({
+    id: `${steps[i].name}-${step.name}`,
+    source: steps[i].name,
+    target: step.name,
+    animated: step.status === "running",
+  }));
 
   return (
     <div className="h-60 rounded-lg border border-line bg-surface">

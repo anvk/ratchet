@@ -18,17 +18,14 @@ export async function listRuns({
   let query = db
     .selectFrom("workflow_runs as r")
     .innerJoin("workflows as w", "w.id", "r.workflow_id")
-    .leftJoin("schedules as s", "s.id", "r.schedule_id")
     .select((eb) => [
       "r.id",
       "w.name as workflow",
       "r.status",
-      "r.failure_reason",
+      "r.error",
       "r.created_at",
       "r.started_at",
       "r.finished_at",
-      "r.scheduled_for",
-      "s.name as schedule",
       // Formatted in SQL to keep the microseconds a JavaScript Date would
       // lose, which would otherwise make the cursor skip or repeat rows.
       sql<string>`to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as(
@@ -89,20 +86,17 @@ export async function getRun(id: string) {
   const run = await db
     .selectFrom("workflow_runs as r")
     .innerJoin("workflows as w", "w.id", "r.workflow_id")
-    .leftJoin("schedules as s", "s.id", "r.schedule_id")
     .select([
       "r.id",
       "r.status",
-      "r.failure_reason",
+      "r.error",
       "r.input",
       "r.created_at",
       "r.started_at",
       "r.finished_at",
-      "r.scheduled_for",
-      "s.name as schedule",
       "w.name as workflow",
       "r.workflow_version",
-      "w.plan_hash as workflow_plan_hash",
+      "r.output",
     ])
     .where("r.id", "=", id)
     .executeTakeFirst();
@@ -113,13 +107,10 @@ export async function getRun(id: string) {
     .select([
       "sr.name",
       "sr.position",
-      "sr.needs",
       "sr.status",
-      "sr.attempt",
       "sr.worker_id",
       "sr.output",
       "sr.error",
-      "sr.failure_reason",
       "sr.ready_at",
       "sr.started_at",
       "sr.finished_at",
@@ -134,7 +125,7 @@ export async function getRun(id: string) {
 export function listRunEvents(runId: string) {
   return db
     .selectFrom("events")
-    .select(["id", "step_name", "type", "attempt", "worker_id", "detail", "at"])
+    .select(["id", "step_name", "type", "worker_id", "detail", "at"])
     .where("run_id", "=", runId)
     .orderBy("id")
     .execute();

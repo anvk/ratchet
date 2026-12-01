@@ -1,16 +1,10 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { canRedrive } from "@ratchet/engine/utils";
-import { useCancelRun } from "../hooks/mutations/useCancelRun";
-import { useRedriveRun } from "../hooks/mutations/useRedriveRun";
 import { useRun } from "../hooks/queries/useRun";
 import { useRunEvents } from "../hooks/queries/useRunEvents";
 import { isRunFinished } from "../utils/runs";
 import type { Step } from "@ratchet/api/types";
-import { FAILURE_REASON_LABELS } from "../constants/statuses";
-import { stepDisplayStatus } from "../utils/steps";
 import { FlowDiagram } from "../components/FlowDiagram";
-import { Button } from "../components/Button";
 import { Elapsed } from "../components/Elapsed";
 import { EventPill } from "../components/EventPill";
 import { StatusBadge } from "../components/StatusBadge";
@@ -27,16 +21,8 @@ function StepDetail({ step }: { step: Step }) {
       <dl className="grid grid-cols-[80px_minmax(0,1fr)] gap-x-3 gap-y-1.5 [&_dt]:text-muted">
         <dt>Status</dt>
         <dd>
-          <StepStatusBadge status={stepDisplayStatus(step)} />
+          <StepStatusBadge status={step.status} />
         </dd>
-        {step.failure_reason && (
-          <>
-            <dt>Reason</dt>
-            <dd>{FAILURE_REASON_LABELS[step.failure_reason]}</dd>
-          </>
-        )}
-        <dt>Attempt</dt>
-        <dd>{step.attempt || "–"}</dd>
         <dt>Worker</dt>
         <dd className="font-mono text-[13px]">{step.worker_id ?? "–"}</dd>
         <dt>Duration</dt>
@@ -45,8 +31,7 @@ function StepDetail({ step }: { step: Step }) {
         </dd>
         {step.error && (
           <>
-            {/* While retrying, the error is the last attempt's, not the step's result. */}
-            <dt>{step.status === "failed" ? "Error" : "Last error"}</dt>
+            <dt>Error</dt>
             <dd className="text-red">{step.error}</dd>
           </>
         )}
@@ -67,8 +52,6 @@ export function RunPage() {
   const { data, error } = useRun({ id });
   const finished = data ? isRunFinished(data.run.status) : false;
   const { data: events } = useRunEvents({ id, finished, enabled: !!data });
-  const redrive = useRedriveRun({ id });
-  const cancel = useCancelRun({ id });
 
   if (error) {
     return (
@@ -83,8 +66,9 @@ export function RunPage() {
   const { run, steps } = data;
   const runningStep = steps.find((s) => s.status === "running");
   const failedStep = steps.find((s) => s.status === "failed");
+  // Undefined until the workflow has asked for its first step.
   const selectedStep =
-    steps.find((s) => s.name === pickedStepName) ?? runningStep ?? failedStep ?? steps.at(-1)!;
+    steps.find((s) => s.name === pickedStepName) ?? runningStep ?? failedStep ?? steps.at(-1);
 
   return (
     <>
@@ -98,59 +82,39 @@ export function RunPage() {
         </h1>
         <div className="flex items-center gap-2.5">
           <StatusBadge status={run.status} />
-          {run.failure_reason && (
-            <span className="text-[13px] text-muted">
-              {FAILURE_REASON_LABELS[run.failure_reason]}
-            </span>
-          )}
           <span className="font-mono text-[13px]">
             <Elapsed start={run.started_at} end={run.finished_at} />
           </span>
-          {!finished && (
-            <Button
-              disabled={cancel.isPending}
-              onClick={() => cancel.mutate()}
-              title="Stops this run: steps that haven't started are skipped and the running step's result is discarded. You can resume it afterwards."
-            >
-              Cancel run
-            </Button>
-          )}
-          {canRedrive(run.status, run.failure_reason) && (
-            <Button
-              variant="primary"
-              disabled={redrive.isPending}
-              onClick={() => redrive.mutate()}
-              title="Runs the steps that didn't succeed again, with fresh attempts. Steps that succeeded keep their results."
-            >
-              Resume run
-            </Button>
-          )}
         </div>
       </div>
-      {cancel.error && (
-        <ErrorMessage>Could not cancel this run: {cancel.error.message}</ErrorMessage>
-      )}
-      {redrive.error && (
-        <ErrorMessage>Could not resume this run: {redrive.error.message}</ErrorMessage>
-      )}
       {run.workflow_description && (
         <p className="mt-0.5 mb-4 text-muted">{run.workflow_description}</p>
       )}
-      {run.scheduled_for && (
-        <p className="mb-4 text-[13px] text-muted">
-          Started by {run.schedule ? `schedule ${run.schedule}` : "a schedule"}, for{" "}
-          {new Date(run.scheduled_for).toLocaleString()}
-        </p>
-      )}
+      {run.error && <ErrorMessage>{run.error}</ErrorMessage>}
 
       <FlowDiagram
         steps={steps}
-        selectedStepName={selectedStep.name}
+        selectedStepName={selectedStep?.name ?? null}
         onSelect={setPickedStepName}
       />
 
+      {run.status === "succeeded" && (
+        <Panel className="mt-4">
+          <h2 className="mb-3 font-semibold">Output</h2>
+          <pre className="overflow-x-auto rounded-md bg-grey-soft p-2.5 font-mono text-xs/normal">
+            {JSON.stringify(run.output, null, 2)}
+          </pre>
+        </Panel>
+      )}
+
       <div className="mt-4 grid grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-4 max-[720px]:grid-cols-1">
-        <StepDetail step={selectedStep} />
+        {selectedStep ? (
+          <StepDetail step={selectedStep} />
+        ) : (
+          <Panel>
+            <p className="text-muted">No steps yet: the workflow hasn't asked for one.</p>
+          </Panel>
+        )}
         <Panel>
           <h2 className="mb-3 font-semibold">Events</h2>
           <ol>

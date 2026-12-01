@@ -18,34 +18,26 @@ export function fakeStore({
     claims: 0,
     completed: 0,
     closed: 0,
-    /** How many times a worker asked whether it still owns its step. */
-    heartbeats: 0,
-    /** What the store answers to that. Set it to false to take the step away. */
-    owned: true,
-    /** How many schedule methods the engine called on the store. */
-    scheduleCalls: 0,
     /** The output of each completeStep call, in order. */
     outputs: [] as unknown[],
-    /** The error and final of each failStep call, in order. */
-    failures: [] as { error: string; final: string | null }[],
+    /** The error of each failStep call, in order. */
+    failures: [] as string[],
   };
   const store: WorkflowStore = {
     syncWorkflows: async () => {},
     startRun: async () => "run",
+    advanceRun: async () => false,
     async claimStep({ workerId }) {
       if (calls.claims === claims) return null;
       calls.claims++;
       return {
         stepRunId: `step-run-${calls.claims}`,
         stepName: step,
-        position: 0,
-        attempt: 1,
-        leaseMs: 30_000,
         workerId,
         runId: "run",
         workflow,
         input: {},
-        outputs: {},
+        saved: { [step]: { status: "open" } },
       };
     },
     completeStep: async ({ output }) => {
@@ -53,35 +45,10 @@ export function fakeStore({
       calls.outputs.push(output);
       return { completed: true, next: null };
     },
-    failStep: async ({ error, final }) => {
-      calls.failures.push({ error, final });
-      return { recorded: true, retryInMs: null, failureReason: "non_retryable" };
+    failStep: async ({ error }) => {
+      calls.failures.push(error);
+      return { recorded: true };
     },
-    extendLease: async () => {
-      calls.heartbeats++;
-      return calls.owned;
-    },
-    redriveRun: async () => false,
-    cancelRun: async () => false,
-    sweepExpiredLeases: async () => 0,
-    createSchedule: async () => {
-      calls.scheduleCalls++;
-      return true;
-    },
-    updateSchedule: async () => {
-      calls.scheduleCalls++;
-      return true;
-    },
-    deleteSchedule: async () => {
-      calls.scheduleCalls++;
-      return true;
-    },
-    setSchedulePaused: async () => {
-      calls.scheduleCalls++;
-      return true;
-    },
-    fireDueSchedules: async () => 0,
-    relayMessages: async () => 0,
     close: async () => {
       calls.closed++;
     },
