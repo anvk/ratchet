@@ -1,0 +1,33 @@
+import type { EventsResponse, RunDetail, RunsResponse, StartRunResponse } from "@ratchet/api/types";
+import type { WorkflowRunStatus } from "@ratchet/engine/constants";
+import type { ApiClient } from "./client";
+
+/** The run endpoints. Reached through a client: `api.runs.list()`. */
+export class Runs {
+  constructor(private readonly client: ApiClient) {}
+
+  /**
+   * GET /runs: one page of runs, newest first, with how many runs there are of
+   * each status. `status` narrows it to one status. Pass a page's `next_cursor`
+   * as `cursor` to get the next page.
+   */
+  list(params: { status?: WorkflowRunStatus; cursor?: string } = {}) {
+    return this.client.get<RunsResponse>("/runs", params);
+  }
+
+  /** GET /runs/{id}: a run and its steps. */
+  get(id: string) {
+    return this.client.get<RunDetail>(`/runs/${id}`);
+  }
+
+  /** GET /runs/{id}/events: a run's history, oldest first. */
+  async events(id: string) {
+    const { events } = await this.client.get<EventsResponse>(`/runs/${id}/events`);
+    return events;
+  }
+
+  /** POST /runs: starts a run of a workflow and returns its id. */
+  start({ workflow, input }: { workflow: string; input: object }) {
+    return this.client.post<StartRunResponse>("/runs", { workflow, input });
+  }
+}
