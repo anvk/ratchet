@@ -5,9 +5,18 @@
 
 import type { ColumnType } from "kysely";
 
-export type Generated<T> = T extends ColumnType<infer S, infer I, infer U>
-  ? ColumnType<S, I | undefined, U>
-  : ColumnType<T, T | undefined, T>;
+export type FailureReason =
+  | "attempts_exhausted"
+  | "lost_worker"
+  | "non_retryable"
+  | "nondeterministic"
+  | "unknown_step"
+  | "workflow_error";
+
+export type Generated<T> =
+  T extends ColumnType<infer S, infer I, infer U>
+    ? ColumnType<S, I | undefined, U>
+    : ColumnType<T, T | undefined, T>;
 
 export type Int8 = ColumnType<string, bigint | number | string, bigint | number | string>;
 
@@ -42,11 +51,14 @@ export interface Events {
 
 export interface StepRuns {
   attempt: Generated<number>;
+  backoff_ms: number | null;
   error: string | null;
+  failure_reason: FailureReason | null;
   finished_at: Timestamp | null;
   id: Generated<string>;
   lease_expires_at: Timestamp | null;
   lease_ms: number | null;
+  max_attempts: number | null;
   name: string;
   output: Json | null;
   position: number;
@@ -61,6 +73,7 @@ export interface WorkflowRuns {
   advance_at: Timestamp | null;
   created_at: Generated<Timestamp>;
   error: string | null;
+  failure_reason: FailureReason | null;
   finished_at: Timestamp | null;
   id: Generated<string>;
   idempotency_key: string | null;

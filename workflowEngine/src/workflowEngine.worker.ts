@@ -1,5 +1,6 @@
 import { hostname } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
+import { NonRetryableError } from "./workflowEngine.errors.ts";
 import { locate } from "./workflowEngine.replay.ts";
 import type {
   AdvanceRun,
@@ -48,8 +49,10 @@ function startHeartbeat({
  * Runs one claimed step, sending heartbeats while it runs, and records whether
  * it succeeded or failed. The step's code is found by running the workflow up
  * to where it asks for this step, with the results the run had saved when the
- * step was claimed. Either way the run is advanced as the result is recorded.
- * Returns the run's next step if the store handed it straight to this worker.
+ * step was claimed. A NonRetryableError fails the step for good; any other
+ * error is retried while it has attempts left. When the step succeeds or fails
+ * for good, the run is advanced as the result is recorded. Returns the run's
+ * next step if the store handed it straight to this worker.
  */
 async function executeStep({
   registry,
@@ -70,16 +73,25 @@ async function executeStep({
 }): Promise<Claim | null> {
   // A worker only claims runs of workflows it has, at the version it has.
   const definition = registry.get(claim.workflow)!;
+  const fn = await locate({
+    request: { run: definition.run, runId: claim.runId, input: claim.input, steps: claim.saved },
+    step: claim.stepName,
+  });
+  if (!fn) {
+    // Retrying can't help: this code doesn't ask for the step on the path the run has taken.
+    await store.failStep({
+      claim,
+      error: `The code of ${claim.workflow} never asked for step ${claim.stepName}`,
+      final: "unknown_step",
+      defaults,
+      advance,
+    });
+    return null;
+  }
+
   const heartbeat = startHeartbeat({ store, workerId, claim });
   let output: unknown;
   try {
-    const fn = await locate({
-      request: { run: definition.run, runId: claim.runId, input: claim.input, steps: claim.saved },
-      step: claim.stepName,
-    });
-    if (!fn) {
-      throw new Error(`The code of ${claim.workflow} never asked for step ${claim.stepName}`);
-    }
     const stepContext: StepRunContext = {
       runId: claim.runId,
       stepName: claim.stepName,
@@ -93,9 +105,21 @@ async function executeStep({
   } catch (err) {
     heartbeat.stop();
     const message = err instanceof Error ? err.message : String(err);
-    const { recorded } = await store.failStep({ claim, error: message, advance });
-    if (recorded) console.log(`[${workerId}] ${claim.stepName} failed: ${message}`);
-    else logRefused({ workerId, claim });
+    const { recorded, retryInMs, failureReason } = await store.failStep({
+      claim,
+      error: message,
+      final: err instanceof NonRetryableError ? "non_retryable" : null,
+      defaults,
+      advance,
+    });
+    if (!recorded) logRefused({ workerId, claim });
+    else if (failureReason) {
+      console.log(`[${workerId}] ${claim.stepName} failed (${failureReason}): ${message}`);
+    } else {
+      console.log(
+        `[${workerId}] ${claim.stepName} attempt ${claim.attempt} failed: ${message} (retrying in ${retryInMs}ms)`,
+      );
+    }
     return null;
   }
   heartbeat.stop();

@@ -1,15 +1,28 @@
+import type { FailureReason } from "./workflowEngine.constants.ts";
+
+/**
+ * Thrown by a step to fail for good, without retries: for a decision, such as
+ * "insufficient funds", rather than a glitch that might pass, such as a timeout.
+ * Any other error is retried while the step has attempts left.
+ */
+export class NonRetryableError extends Error {
+  override name = "NonRetryableError";
+}
+
 /**
  * Thrown into a workflow function, where it asked for the step, when that step
- * has failed. The function may catch it and carry on. The message is the
- * step's own error.
+ * has failed for good. The function may catch it and carry on. `reason` says
+ * why the step failed, and the message is the step's own error.
  */
 export class StepFailedError extends Error {
   override name = "StepFailedError";
   readonly step: string;
+  readonly reason: FailureReason;
 
-  constructor({ step, message }: { step: string; message: string }) {
+  constructor({ step, reason, message }: { step: string; reason: FailureReason; message: string }) {
     super(message);
     this.step = step;
+    this.reason = reason;
   }
 }
 

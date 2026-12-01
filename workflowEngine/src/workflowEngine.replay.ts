@@ -1,5 +1,5 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { StepFailedError } from "./workflowEngine.errors.ts";
+import { NonRetryableError, StepFailedError } from "./workflowEngine.errors.ts";
 import type {
   Decision,
   ReplayRequest,
@@ -59,7 +59,7 @@ async function replay<Input>({
       if (saved?.status === "succeeded") return Promise.resolve(saved.output as Output);
       if (saved?.status === "failed") {
         const failed = Promise.reject<Output>(
-          new StepFailedError({ step: name, message: saved.error }),
+          new StepFailedError({ step: name, reason: saved.reason, message: saved.error }),
         );
         // The function may ask for a step and only wait for it later, or never.
         // Without this, Node would treat the rejection as unhandled meanwhile.
@@ -91,10 +91,18 @@ async function replay<Input>({
 
 /** What is wrong with a step's settings, as messages. Empty if nothing is. */
 function problemsWith({ name, options }: { name: string; options: StepOptions }): string[] {
-  const { leaseMs } = options;
-  return leaseMs === undefined || (Number.isInteger(leaseMs) && leaseMs > 0)
-    ? []
-    : [`Step ${name} needs a whole, positive leaseMs`];
+  const problems: string[] = [];
+  const wholeAndAtLeast = (value: number | undefined, least: number) =>
+    value === undefined || (Number.isInteger(value) && value >= least);
+  for (const key of ["leaseMs", "maxAttempts"] as const) {
+    if (!wholeAndAtLeast(options[key], 1)) {
+      problems.push(`Step ${name} needs a whole, positive ${key}`);
+    }
+  }
+  if (!wholeAndAtLeast(options.backoffMs, 0)) {
+    problems.push(`Step ${name} needs a whole backoffMs of 0 or more`);
+  }
+  return problems;
 }
 
 /**
@@ -102,7 +110,7 @@ function problemsWith({ name, options }: { name: string; options: StepOptions })
  * did: finished, failed, or which steps it is waiting for. Runs no step.
  *
  * It also checks the function against the two rules replaying depends on, and
- * fails the run when one is broken:
+ * fails the run with `nondeterministic` when one is broken:
  *
  * - Every step the run has saved must be asked for again. One that isn't means
  *   the function took a different path this time: its code changed under the
@@ -110,28 +118,32 @@ function problemsWith({ name, options }: { name: string; options: StepOptions })
  * - The function may only wait on `ctx`. One that is waiting while everything
  *   it asked for is saved is waiting on something a replay can't see.
  *
- * A step with no name, a name used twice, or settings that make no sense
- * fails the run too.
+ * A step with no name, a name used twice, or settings that make no sense is
+ * the function's own mistake, and fails the run with `workflow_error`.
  */
 export async function advance<Input>(request: ReplayRequest<Input>): Promise<Decision> {
   const { asked, usedTwice, unnamed, outcome } = await replay({ request });
   const { steps } = request;
 
-  if (unnamed) return { kind: "failed", error: "A step needs a name" };
+  if (unnamed) return { kind: "failed", reason: "workflow_error", error: "A step needs a name" };
   if (usedTwice.length > 0) {
     return {
       kind: "failed",
+      reason: "workflow_error",
       error: `A step name was used more than once: ${usedTwice.join(", ")}`,
     };
   }
 
   const invalid = [...asked].flatMap(([name, options]) => problemsWith({ name, options }));
-  if (invalid.length > 0) return { kind: "failed", error: invalid.join("; ") };
+  if (invalid.length > 0) {
+    return { kind: "failed", reason: "workflow_error", error: invalid.join("; ") };
+  }
 
   const notAskedAgain = Object.keys(steps).filter((name) => !asked.has(name));
   if (notAskedAgain.length > 0) {
     return {
       kind: "failed",
+      reason: "nondeterministic",
       error: `The workflow didn't ask again for steps it asked for before: ${notAskedAgain.join(", ")}`,
     };
   }
@@ -140,11 +152,14 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
 
   if (outcome) {
     const { error } = outcome;
+    // A step's failure that the function let through fails the run for the step's reason.
+    if (error instanceof StepFailedError) {
+      return { kind: "failed", reason: error.reason, error: error.message, step: error.step };
+    }
     return {
       kind: "failed",
+      reason: error instanceof NonRetryableError ? "non_retryable" : "workflow_error",
       error: error instanceof Error ? error.message : String(error),
-      // Set when the function let a step's failure through.
-      ...(error instanceof StepFailedError ? { step: error.step } : {}),
     };
   }
 
@@ -152,7 +167,11 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
     (name) => !Object.hasOwn(steps, name) || steps[name].status === "open",
   );
   if (unfinished.length === 0) {
-    return { kind: "failed", error: "The workflow is waiting on something that isn't a step" };
+    return {
+      kind: "failed",
+      reason: "nondeterministic",
+      error: "The workflow is waiting on something that isn't a step",
+    };
   }
   return {
     kind: "parked",

@@ -1,10 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { WorkflowEngineSettings, WorkflowStore } from "./workflowEngine.types.ts";
+import { stepDefaults } from "./workflowEngine.utils.ts";
 
 /**
  * Looks after steps whose worker has gone silent, until stopSignal fires.
  * Every sweepIntervalMs it makes each running step whose lease has expired
- * ready again, so another worker claims it. A sweep that fails, because the
+ * ready again, so another worker claims it, or fails it for good if it has no
+ * attempts left. A sweep that fails, because the
  * store is unreachable, is tried again on the next round.
  *
  * Any number of orchestrators can run at once.
@@ -27,9 +29,9 @@ export async function runOrchestrator({
 
   while (!stopSignal.aborted) {
     try {
-      const swept = await store.sweepExpiredLeases();
+      const swept = await store.sweepExpiredLeases({ defaults: stepDefaults(settings) });
       if (swept > 0) {
-        console.log(`[orchestrator] made ${swept} step(s) with expired leases ready again`);
+        console.log(`[orchestrator] swept ${swept} step(s) with expired leases`);
       }
     } catch (err) {
       console.error("[orchestrator] sweep failed:", err instanceof Error ? err.message : err);

@@ -26,21 +26,26 @@ orchestrator, so they hold while at least one orchestrator is running.
   throws, the run fails with that error. Either way the run is over at once:
   every step it asked for that hasn't finished becomes `skipped`. One that was
   still running is told at its next heartbeat, and its result is refused.
-- **A step that fails is thrown into the workflow, where it asked for the
-  step.** As a `StepFailedError`, with the step's name and message. The
-  workflow may catch it and carry on, for example to undo earlier work. If it
-  doesn't, the run fails with that message.
+- **A step that fails for good is thrown into the workflow, where it asked for
+  the step.** As a `StepFailedError`, with the step's name, reason and message.
+  The workflow may catch it and carry on, for example to undo earlier work. If
+  it doesn't, the run fails with that step's reason.
+- **An error in the workflow's own code fails the run, and isn't retried.**
+  With `non_retryable` for a `NonRetryableError`, and `workflow_error` for
+  anything else.
 - **A workflow that takes a different path than before fails its run, it
   doesn't quietly do something else.** If the code doesn't ask again for a step
-  the run has saved, or waits on something that isn't a step, the run fails.
-  That happens when the code changed under the run without a new `version`, or
-  decides on something that isn't saved.
+  the run has saved, or waits on something that isn't a step, the run fails
+  with `nondeterministic`. That happens when the code changed under the run
+  without a new `version`, or decides on something that isn't saved.
 - **A step needs a name, used once in a run, and settings that make sense.**
-  Otherwise the run fails.
+  Otherwise the run fails with `workflow_error`.
 - **A step is found by running the workflow up to it.** A worker that claims a
   step runs the workflow's code, with the results saved when it claimed, until
   the code asks for that step, and runs the function given there. If the code
-  never asks, the step fails.
+  never asks, the step fails with `unknown_step`.
+- **A step's settings come from where the workflow asks for it.** `leaseMs`,
+  `maxAttempts` and `backoffMs`, each falling back to the engine's.
 
 ## Steps and runs
 
@@ -59,6 +64,24 @@ orchestrator, so they hold while at least one orchestrator is running.
   however the step is claimed, including when a worker takes the next step of
   its run straight after finishing one.
 - **A lease is swept once,** however many orchestrators are running.
+- **A step that throws is retried, and only that step.** It runs again after a
+  backoff (its `backoffMs`, doubling each time up to the engine's
+  `maxBackoffMs`, spread by up to 20%), while it has attempts left. Steps that
+  already succeeded never run again.
+- **A retry doesn't start before its backoff is over.** A step waiting to retry
+  can't be claimed until then.
+- **A `NonRetryableError` fails the step at once,** whatever attempts it has
+  left.
+- **Every step has a limit on attempts.** Its own `maxAttempts`, or the
+  engine's default. Errors and lost leases both use up attempts, so a step that
+  crashes its worker every time stops too, with `lost_worker`.
+- **Every failed step and run records why.** `failure_reason` is set exactly
+  when the status is `failed` (a database check enforces it): `non_retryable`,
+  `attempts_exhausted`, `lost_worker`, `unknown_step`, `workflow_error` or
+  `nondeterministic`.
+- **A run is told when one of its steps is failed by the orchestrator.** The
+  orchestrator never runs your code, so it marks the run, and a worker with the
+  run's version runs the code, which may catch the failure.
 - **One worker runs a run's code at a time.** Two workers never work out what
   the same run does next at once.
 - **A worker only works on runs it has the same code for.** A run belongs to
@@ -90,13 +113,12 @@ orchestrator, so they hold while at least one orchestrator is running.
 
 - **Lost steps wait for an orchestrator.** With none running, a step whose
   worker died stays `running`.
-- **A step that keeps losing its worker is tried for ever.** There is no limit
-  on attempts, so a step that crashes its worker every time does so again and
-  again.
 - **A step that blocks the event loop for longer than its lease loses it,**
   because heartbeats can't run. Give heavy synchronous steps a longer `leaseMs`.
-- **A step that throws isn't tried again.** It has failed, and unless the
-  workflow catches that, so has the run. Only a lost lease runs a step again.
+- **A failed run stays failed.** Once the cause is fixed, there is no way to
+  carry it on from where it stopped; start a new run.
+- **The engine can't make a step's side effects safe to repeat.** It retries;
+  each step has to recognise a repeat itself, with its idempotency key.
 - **A step can run for as long as it likes.** Nothing cuts it off.
 - **A run can't be stopped or resumed from outside.** It ends when its code
   does.

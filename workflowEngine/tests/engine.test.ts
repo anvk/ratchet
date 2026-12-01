@@ -72,10 +72,14 @@ test("a failed step fails the run, and the steps after it are never asked for", 
 
   const run = await db
     .selectFrom("workflow_runs")
-    .select(["status", "error"])
+    .select(["status", "error", "failure_reason"])
     .where("id", "=", runId)
     .executeTakeFirstOrThrow();
-  assert.deepEqual(run, { status: "failed", error: "second failed" });
+  assert.deepEqual(run, {
+    status: "failed",
+    error: "second failed",
+    failure_reason: "non_retryable",
+  });
 
   assert.deepEqual(await stepStatuses(runId), [
     { name: "first", status: "succeeded" },

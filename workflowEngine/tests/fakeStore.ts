@@ -27,8 +27,8 @@ export function fakeStore({
     owned: true,
     /** The output of each completeStep call, in order. */
     outputs: [] as unknown[],
-    /** The error of each failStep call, in order. */
-    failures: [] as string[],
+    /** The error and final of each failStep call, in order. */
+    failures: [] as { error: string; final: string | null }[],
   };
   const store: WorkflowStore = {
     syncWorkflows: async () => {},
@@ -54,9 +54,9 @@ export function fakeStore({
       calls.outputs.push(output);
       return { completed: true, next: null };
     },
-    failStep: async ({ error }) => {
-      calls.failures.push(error);
-      return { recorded: true };
+    failStep: async ({ error, final }) => {
+      calls.failures.push({ error, final });
+      return { recorded: true, retryInMs: null, failureReason: "non_retryable" };
     },
     extendLease: async () => {
       calls.heartbeats++;

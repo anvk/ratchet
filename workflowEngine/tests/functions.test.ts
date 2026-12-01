@@ -14,6 +14,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   createWorkflowEngine,
   defineWorkflow,
+  NonRetryableError,
   StepFailedError,
   type WorkflowDefinition,
 } from "../src/index.ts";
@@ -30,7 +31,7 @@ const engineFor = (definitions: WorkflowDefinition[]) =>
   createWorkflowEngine({
     workflows: definitions,
     store: { ...store, close: async () => {} },
-    settings: { pollMs: 5 },
+    settings: { pollMs: 5, backoffMs: 10 },
   });
 
 /** Starts a run of a workflow on workers in this process, waits for it to finish, and stops the workers. */
@@ -54,11 +55,11 @@ async function runToEnd<Input>(
   }
 }
 
-/** A run's status, error, output and mark. */
+/** A run's status, error, failure reason, output and mark. */
 const runRow = (runId: string) =>
   db
     .selectFrom("workflow_runs")
-    .select(["status", "error", "output", "advance_at"])
+    .select(["status", "error", "failure_reason", "output", "advance_at"])
     .where("id", "=", runId)
     .executeTakeFirstOrThrow();
 
@@ -66,7 +67,7 @@ const runRow = (runId: string) =>
 const stepRows = (runId: string) =>
   db
     .selectFrom("step_runs")
-    .select(["name", "status", "error", "output"])
+    .select(["name", "status", "error", "failure_reason", "attempt", "output"])
     .where("run_id", "=", runId)
     .orderBy("position")
     .execute();
@@ -119,7 +120,7 @@ test("a workflow chooses its steps as it goes, from what earlier steps returned"
         const answered = await ctx.step(`ask-${vendor}`, () => vendor === ctx.input.working);
         if (answered) return ctx.step("use", () => ({ used: vendor }));
       }
-      throw new Error("No vendor answered");
+      throw new NonRetryableError("No vendor answered");
     },
   });
 
@@ -134,8 +135,9 @@ test("a workflow chooses its steps as it goes, from what earlier steps returned"
   const failed = await runRow(none);
   assert.equal(failed.status, "failed");
   assert.equal(failed.error, "No vendor answered");
+  assert.equal(failed.failure_reason, "non_retryable");
   const [event] = await eventsOf(none, "run_failed");
-  assert.deepEqual(event.detail, { error: "No vendor answered" });
+  assert.deepEqual(event.detail, { error: "No vendor answered", failureReason: "non_retryable" });
 });
 
 test("steps asked for together are all ready at once, and the workflow goes on when all are done", async () => {
@@ -190,13 +192,17 @@ test("a workflow can catch a step's failure and undo what it did", async () => {
     async run(ctx) {
       const flight = await ctx.step("book-flight", () => "FL-1");
       try {
-        await ctx.step("book-hotel", () => {
-          throw new Error("No rooms");
-        });
+        await ctx.step(
+          "book-hotel",
+          () => {
+            throw new Error("No rooms");
+          },
+          { maxAttempts: 2 },
+        );
       } catch (err) {
         if (!(err instanceof StepFailedError)) throw err;
         await ctx.step("cancel-flight", () => `cancelled ${flight}`);
-        return { booked: false, because: err.message, failed: err.step };
+        return { booked: false, because: err.message, failed: err.step, reason: err.reason };
       }
       return { booked: true };
     },
@@ -205,19 +211,29 @@ test("a workflow can catch a step's failure and undo what it did", async () => {
   const runId = await runToEnd(booking);
 
   assert.deepEqual(
-    (await stepRows(runId)).map(({ name, status, error }) => ({ name, status, error })),
+    (await stepRows(runId)).map(({ name, status, failure_reason, attempt }) => ({
+      name,
+      status,
+      failure_reason,
+      attempt,
+    })),
     [
-      { name: "book-flight", status: "succeeded", error: null },
-      { name: "book-hotel", status: "failed", error: "No rooms" },
-      { name: "cancel-flight", status: "succeeded", error: null },
+      { name: "book-flight", status: "succeeded", failure_reason: null, attempt: 1 },
+      { name: "book-hotel", status: "failed", failure_reason: "attempts_exhausted", attempt: 2 },
+      { name: "cancel-flight", status: "succeeded", failure_reason: null, attempt: 1 },
     ],
   );
   const run = await runRow(runId);
   assert.equal(run.status, "succeeded", "a failure the workflow handled doesn't fail the run");
-  assert.deepEqual(run.output, { booked: false, because: "No rooms", failed: "book-hotel" });
+  assert.deepEqual(run.output, {
+    booked: false,
+    because: "No rooms",
+    failed: "book-hotel",
+    reason: "attempts_exhausted",
+  });
 });
 
-test("an error in the workflow's own code fails the run", async () => {
+test("an error in the workflow's own code fails the run with workflow_error, without retrying", async () => {
   const buggy = defineWorkflow({
     name: "fn-buggy",
     version: "1",
@@ -232,10 +248,12 @@ test("an error in the workflow's own code fails the run", async () => {
   const run = await runRow(runId);
   assert.equal(run.status, "failed");
   assert.equal(run.error, "value.total is not a function");
+  assert.equal(run.failure_reason, "workflow_error");
   assert.deepEqual(await stepNames(runId), ["load"]);
+  assert.equal((await eventsOf(runId, "step_claimed")).length, 1);
 });
 
-test("a workflow that stops asking for a step it asked for before fails the run", async () => {
+test("a workflow that stops asking for a step it asked for before fails the run as nondeterministic", async () => {
   let stepName = "first-name";
   const renamed = defineWorkflow({
     name: "fn-renamed",
@@ -266,6 +284,7 @@ test("a workflow that stops asking for a step it asked for before fails the run"
 
   const run = await runRow(runId);
   assert.equal(run.status, "failed");
+  assert.equal(run.failure_reason, "nondeterministic");
   assert.match(run.error ?? "", /didn't ask again for steps it asked for before: first-name/);
   assert.deepEqual(
     await stepNames(runId),
@@ -274,7 +293,7 @@ test("a workflow that stops asking for a step it asked for before fails the run"
   );
 });
 
-test("a step the code no longer asks for fails when a worker goes to run it", async () => {
+test("a step the code no longer asks for fails with unknown_step when a worker goes to run it", async () => {
   let stepName = "old";
   const moved = defineWorkflow({
     name: "fn-moved",
@@ -299,7 +318,12 @@ test("a step the code no longer asks for fails when a worker goes to run it", as
   const [old] = await stepRows(runId);
   assert.equal(old.status, "failed");
   assert.equal(old.error, "The code of fn-moved never asked for step old");
-  assert.equal((await runRow(runId)).status, "failed");
+  assert.equal(old.failure_reason, "unknown_step");
+  assert.equal(old.attempt, 1, "it isn't retried: the code wouldn't ask for it next time either");
+  // The run fails too. Its own reason is that its code took a different path.
+  const run = await runRow(runId);
+  assert.equal(run.status, "failed");
+  assert.equal(run.failure_reason, "nondeterministic");
 });
 
 test("if a run's code can't be run, nothing changes and the run stays marked", async () => {
@@ -343,20 +367,70 @@ test("two workers never run the same run's code at once", async () => {
   await store.syncWorkflows([once]);
   const runId = await store.startRun({ definition: once });
 
-  // The first worker is part-way through advancing the run when the second looks.
-  let secondFound: boolean | undefined;
-  const firstFound = await store.advanceRun({
+  // The second worker looks while the first is part-way through advancing the
+  // run. It waits for the first, then finds nothing left to do.
+  let second: Promise<boolean> | undefined;
+  let codeRuns = 0;
+  const first = await store.advanceRun({
     workflows: [once],
     advance: async (run) => {
-      secondFound = await store.advanceRun({ workflows: [once], advance: advanceFor([once]) });
+      codeRuns++;
+      second = store.advanceRun({
+        workflows: [once],
+        advance: (again) => {
+          codeRuns++;
+          return advanceFor([once])(again);
+        },
+      });
+      await sleep(100);
       return advanceFor([once])(run);
     },
   });
 
-  assert.equal(firstFound, true);
-  assert.equal(secondFound, false, "the second worker should pass over a run that is held");
+  assert.equal(first, true);
+  await second;
+  assert.equal(codeRuns, 1, "only one of the two should have run the code");
   assert.deepEqual(await stepNames(runId), ["only"]);
   assert.equal((await eventsOf(runId, "run_started")).length, 1);
+  await db.deleteFrom("workflow_runs").where("id", "=", runId).execute();
+});
+
+test("a marked run that another transaction holds is waited for, not missed", async () => {
+  const held = defineWorkflow({
+    name: "fn-held",
+    version: "1",
+    run: (ctx) => ctx.step("only", () => "done"),
+  });
+  await store.syncWorkflows([held]);
+  const runId = await store.startRun({ definition: held });
+
+  // Something that isn't an advance holds the run for a moment, as a lease
+  // sweep or a retry being scheduled would.
+  let release = () => {};
+  let locked = () => {};
+  const isLocked = new Promise<void>((resolve) => (locked = resolve));
+  const holding = db.transaction().execute(async (trx) => {
+    await trx
+      .selectFrom("workflow_runs")
+      .select("id")
+      .where("id", "=", runId)
+      .forNoKeyUpdate()
+      .execute();
+    locked();
+    await new Promise<void>((resolve) => (release = resolve));
+  });
+  await isLocked;
+
+  const advancing = store.advanceRun({ workflows: [held], advance: advanceFor([held]) });
+  let settled = false;
+  void advancing.then(() => (settled = true));
+  await sleep(200);
+  assert.equal(settled, false, "it should be waiting for the run, not giving up on it");
+
+  release();
+  await holding;
+  assert.equal(await advancing, true);
+  assert.deepEqual(await stepNames(runId), ["only"]);
   await db.deleteFrom("workflow_runs").where("id", "=", runId).execute();
 });
 

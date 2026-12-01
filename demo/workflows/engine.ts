@@ -15,5 +15,9 @@ export const engine = createWorkflowEngine({
     // Steps can set their own leaseMs; this is the default.
     leaseMs: 30_000,
     sweepIntervalMs: 1000,
+    // Steps can set their own maxAttempts and backoffMs; these are the defaults.
+    maxAttempts: 3,
+    backoffMs: 1000,
+    maxBackoffMs: 30_000,
   },
 });

@@ -15,6 +15,17 @@ CREATE TYPE step_run_status AS ENUM (
   'skipped'    -- asked for, but its run finished before it did
 );
 
+-- Why a step, and so its run, failed. Statuses say what can happen next, and
+-- every failure is final; this says why, which tells you what to do about it.
+CREATE TYPE failure_reason AS ENUM (
+  'non_retryable',      -- the step threw a NonRetryableError, like a declined payment
+  'attempts_exhausted', -- it kept throwing until it ran out of attempts
+  'lost_worker',        -- it kept losing its worker until it ran out of attempts
+  'unknown_step',       -- the workflow's code never asked for the step when a worker went to run it
+  'nondeterministic',   -- the workflow didn't take the path its saved steps say it took before
+  'workflow_error'      -- the workflow's own code threw an error that wasn't a step's
+);
+
 -- One row per version of a workflow, saved by sync. A workflow is code, so
 -- there is nothing else to save about it: a run belongs to the version it
 -- started on, and only workers with that version work on it.
@@ -40,13 +51,17 @@ CREATE TABLE workflow_runs (
   created_at  timestamptz NOT NULL DEFAULT now(),
   started_at  timestamptz,
   finished_at timestamptz,
-  -- Set while the workflow's code is waiting to be run: from when the run is
-  -- created until a worker with its version runs the code for the first time.
+  -- Set when something has happened that the workflow's code should see: the
+  -- run was created, or a step failed for good with no worker at hand. A worker
+  -- with the run's version runs the code again and clears it.
   advance_at  timestamptz,
   -- What the workflow's code returned. Null until the run succeeds.
   output      jsonb,
-  -- Why the run failed. Null unless it did.
-  error       text
+  -- The message the run failed with. Null unless it did.
+  error       text,
+  -- Why the run failed: its step's reason, if a step failed it.
+  failure_reason failure_reason,
+  CHECK ((status = 'failed') = (failure_reason IS NOT NULL))
 );
 
 -- Keyset pagination for the runs list, with and without a status filter.
@@ -65,9 +80,11 @@ CREATE TABLE step_runs (
   -- The order in which the workflow asked for its steps.
   position    int  NOT NULL,
   status      step_run_status NOT NULL DEFAULT 'ready',
-  -- The lease the workflow gave where it asked for the step. Null means the
+  -- The settings the workflow gave where it asked for the step. Null means the
   -- engine's default.
-  lease_ms    int CHECK (lease_ms > 0),
+  lease_ms     int CHECK (lease_ms > 0),
+  max_attempts int CHECK (max_attempts > 0),
+  backoff_ms   int CHECK (backoff_ms >= 0),
   -- How many times the step has been claimed. A late result from an earlier
   -- attempt doesn't match and is refused.
   attempt     int  NOT NULL DEFAULT 0,
@@ -80,11 +97,15 @@ CREATE TABLE step_runs (
   -- While running: the worker owns the step until then, unless it extends the
   -- lease with a heartbeat. After that, the orchestrator makes the step ready again.
   lease_expires_at timestamptz,
+  -- Set exactly when the step has failed.
+  failure_reason failure_reason,
+  CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
   UNIQUE (run_id, name),
   UNIQUE (run_id, position)
 );
 
 -- Small because it covers only claimable steps, however much history builds up.
+-- Also serves retries: a step waiting to retry is ready with ready_at in the future.
 CREATE INDEX step_runs_claim_idx ON step_runs (ready_at, id) WHERE status = 'ready';
 -- Lets the orchestrator find expired leases without scanning finished steps.
 CREATE INDEX step_runs_lease_idx ON step_runs (lease_expires_at) WHERE status = 'running';

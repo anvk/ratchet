@@ -3,7 +3,7 @@ import type { PillTone } from "../components/Pill";
 /**
  * The colour of each event type in a run's history: green for successes, red
  * for failures, blue for work starting, amber for a step that will run again
- * because its worker went silent, and grey for waiting and for steps that were
+ * (a retry, or a lease lost by a silent worker), and grey for waiting and for steps that were
  * skipped. Unknown types show grey.
  */
 export const EVENT_TONES: Record<string, PillTone> = {
@@ -17,4 +17,5 @@ export const EVENT_TONES: Record<string, PillTone> = {
   step_failed: "red",
   step_skipped: "grey",
   step_lease_expired: "amber",
+  step_retry_scheduled: "amber",
 };

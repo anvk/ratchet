@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { defineWorkflow } from "../../src/index.ts";
+import { defineWorkflow, NonRetryableError } from "../../src/index.ts";
 
 interface PipelineInput {
   /** Name of the step that should throw. */
@@ -11,10 +11,10 @@ export const pipeline = defineWorkflow<PipelineInput>({
   name: "pipeline",
   version: "1",
   async run(ctx) {
-    /** A step that fails if input.failAt names it, and otherwise adds one to `to`. */
+    /** A step that fails for good if input.failAt names it, and otherwise adds one to `to`. */
     const add = (name: string, to: number) =>
       ctx.step(name, (step) => {
-        if (ctx.input.failAt === name) throw new Error(`${name} failed`);
+        if (ctx.input.failAt === name) throw new NonRetryableError(`${name} failed`);
         return { total: to + 1, idempotencyKey: step.idempotencyKey };
       });
     const first = await add("first", 0);
@@ -58,5 +58,52 @@ export const slow = defineWorkflow<SlowInput>({
   },
 });
 
+interface FlakyInput {
+  /** How many attempts fail before one succeeds. */
+  failures?: number;
+  /** Fail with a NonRetryableError instead, which shouldn't be retried. */
+  final?: boolean;
+}
+
+/** A step that fails its first few attempts, with quick retries, between two plain steps. */
+export const flaky = defineWorkflow<FlakyInput>({
+  name: "flaky",
+  version: "1",
+  async run(ctx) {
+    await ctx.step("prepare", () => ({ prepared: true }));
+    await ctx.step(
+      "call",
+      (step) => {
+        if (ctx.input.final) throw new NonRetryableError("Declined");
+        if (step.attempt <= (ctx.input.failures ?? 0)) {
+          throw new Error(`Timed out on attempt ${step.attempt}`);
+        }
+        return { attempt: step.attempt };
+      },
+      { maxAttempts: 4, backoffMs: 50 },
+    );
+    await ctx.step("after", () => null);
+  },
+});
+
+/** A step that blocks its worker past its lease on every attempt, like one that keeps crashing it. */
+export const doomed = defineWorkflow({
+  name: "doomed",
+  version: "1",
+  async run(ctx) {
+    await ctx.step(
+      "hog",
+      () => {
+        const until = Date.now() + 700;
+        while (Date.now() < until) {
+          // Busy, so no heartbeat can run.
+        }
+        return null;
+      },
+      { leaseMs: 200, maxAttempts: 2 },
+    );
+  },
+});
+
 /** The workflows the test workers know. */
-export const workflows = [pipeline, slow];
+export const workflows = [pipeline, slow, flaky, doomed];

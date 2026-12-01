@@ -4,7 +4,7 @@
 //
 // Safe to import in a browser: this file only imports types.
 
-import type { StepRunStatus, WorkflowRunStatus } from "@ratchet/engine/constants";
+import type { FailureReason, StepRunStatus, WorkflowRunStatus } from "@ratchet/engine/constants";
 
 /** `400`, `404` and other errors. `issues` lists what was wrong with a malformed request. */
 export interface ErrorResponse {
@@ -69,8 +69,10 @@ export interface RunSummary {
   workflow: string;
   workflow_title: string;
   status: WorkflowRunStatus;
-  /** Why the run failed. Null unless it did. */
+  /** The message the run failed with. Null unless it did. */
   error: string | null;
+  /** Why the run failed: its step's reason, if a step failed it. Null unless failed. */
+  failure_reason: FailureReason | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -103,7 +105,11 @@ export interface Step {
   attempt: number;
   worker_id: string | null;
   output: unknown;
+  /** The step's error, or while it waits to retry, its last attempt's. */
   error: string | null;
+  /** Why the step failed. Null unless failed. */
+  failure_reason: FailureReason | null;
+  /** When the step can be claimed. In the future while it waits to retry. */
   ready_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -125,7 +131,8 @@ export interface RunDetail {
 /**
  * One entry in a run's history. `type` is one of `run_queued`, `run_started`,
  * `run_succeeded`, `run_failed`, `step_ready`, `step_claimed`,
- * `step_succeeded`, `step_failed`, `step_skipped` or `step_lease_expired`.
+ * `step_succeeded`, `step_failed`, `step_skipped`, `step_lease_expired` or
+ * `step_retry_scheduled`.
  */
 export interface RunEvent {
   id: string;
