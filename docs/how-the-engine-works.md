@@ -135,8 +135,6 @@ loop:
   neither                 → sleep 250ms (pollMs), try again
 ```
 
-`pnpm dev` starts **3 workers**, each a separate process. They never talk to each other. The database is the only thing they share.
-
 **Running a marked run's code** is called **advancing** it (`advanceRun` in `postgres.store.ts`). For run A, in one transaction, the worker locks the run, replays the function against what is saved (nothing), and gets "parked, I need `receive-payment`". So it:
 
 1. removes the mark and sets the run to **`running`**;
@@ -170,8 +168,6 @@ FOR UPDATE SKIP LOCKED;
 So worker 1 gets step A, worker 2 skips A and gets step B, worker 3 gets C, all at the same moment with no waiting. Then, still in that transaction, the worker marks the step **`running`** and records its `worker_id`.
 
 Marked runs are picked the same way, so two workers never run the same run's code at once.
-
-One test (`engine.test.ts`) starts 40 runs with 6 workers and checks that every step was claimed exactly once.
 
 ---
 

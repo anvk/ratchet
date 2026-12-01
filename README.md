@@ -146,8 +146,8 @@ export const engine = createWorkflowEngine({
 
 ### Run two kinds of process
 
-They only share the database, so each can run as its own process, container
-or pod.
+They only share the database, so each can run as its own process or
+container.
 
 **Whatever starts runs**, such as your API. `sync()` saves each workflow's
 name and version, which starting a run needs; call it once at startup.
@@ -188,10 +188,10 @@ Workers don't call `sync()`.
 - Build both from one image and choose the entry file with the command, so
   every process runs the same code.
 - Each worker needs a unique id. It defaults to `hostname-pid`, which is
-  unique per pod in Kubernetes, or pass `runWorker({ workerId })`.
+  unique as long as each container has its own hostname, or pass
+  `runWorker({ workerId })`.
 - Keep `closeTimeoutMs` below the time your platform waits between SIGTERM and
-  killing the process (30 seconds in Kubernetes), so a worker can finish the
-  step it is on.
+  killing the process, so a worker can finish the step it is on.
 - Each process keeps up to 10 Postgres connections. Keep processes × 10 under
   Postgres's `max_connections`.
 
