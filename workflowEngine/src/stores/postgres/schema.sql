@@ -65,18 +65,29 @@ CREATE TABLE step_runs (
   -- The order in which the workflow asked for its steps.
   position    int  NOT NULL,
   status      step_run_status NOT NULL DEFAULT 'ready',
+  -- The lease the workflow gave where it asked for the step. Null means the
+  -- engine's default.
+  lease_ms    int CHECK (lease_ms > 0),
+  -- How many times the step has been claimed. A late result from an earlier
+  -- attempt doesn't match and is refused.
+  attempt     int  NOT NULL DEFAULT 0,
   worker_id   text,
   output      jsonb,
   error       text,
   ready_at    timestamptz NOT NULL DEFAULT now(),
   started_at  timestamptz,
   finished_at timestamptz,
+  -- While running: the worker owns the step until then, unless it extends the
+  -- lease with a heartbeat. After that, the orchestrator makes the step ready again.
+  lease_expires_at timestamptz,
   UNIQUE (run_id, name),
   UNIQUE (run_id, position)
 );
 
 -- Small because it covers only claimable steps, however much history builds up.
 CREATE INDEX step_runs_claim_idx ON step_runs (ready_at, id) WHERE status = 'ready';
+-- Lets the orchestrator find expired leases without scanning finished steps.
+CREATE INDEX step_runs_lease_idx ON step_runs (lease_expires_at) WHERE status = 'running';
 
 -- Append-only history, written in the same transaction as each state change.
 CREATE TABLE events (
@@ -84,6 +95,7 @@ CREATE TABLE events (
   run_id    uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
   step_name text,
   type      text NOT NULL,
+  attempt   int,
   worker_id text,
   detail    jsonb,
   -- clock_timestamp, not now(): now() is frozen at the start of a transaction.

@@ -10,6 +10,7 @@ import {
   createWorkflowEngine,
   FINISHED_RUN_STATUSES,
   type AdvanceRun,
+  type StepDefaults,
   type WorkflowDefinition,
 } from "../src/index.ts";
 import { createPostgresStore, db } from "../src/stores/postgres/index.ts";
@@ -19,6 +20,9 @@ const WORKER = fileURLToPath(new URL("./fixtures/worker.ts", import.meta.url));
 const SCHEMA = fileURLToPath(new URL("../src/stores/postgres/schema.sql", import.meta.url));
 
 export const store = createPostgresStore();
+
+/** Engine defaults for tests that call the store by hand, with a long lease. */
+export const defaults: StepDefaults = { leaseMs: 60_000 };
 
 /**
  * What an engine gives the store to run a workflow's code with, for tests that
@@ -39,6 +43,7 @@ export async function advanceAll(definitions: WorkflowDefinition[]) {
 }
 
 const workers: ChildProcess[] = [];
+const workerIds = new Map<ChildProcess, string>();
 
 /** Recreates the test database from the Postgres store's schema.sql. */
 async function resetDatabase() {
@@ -64,7 +69,15 @@ export async function startWorkers(count: number) {
       stdio: ["ignore", "ignore", "inherit"],
     });
     workers.push(worker);
+    workerIds.set(worker, `test-worker-${i}`);
   }
+}
+
+/** Sends a signal to one worker process, found by its WORKER_ID. */
+export function signalWorker(workerId: string, signal: NodeJS.Signals) {
+  const worker = workers.find((w) => workerIds.get(w) === workerId);
+  if (!worker) throw new Error(`No worker ${workerId}`);
+  worker.kill(signal);
 }
 
 /** Shuts down the workers and closes the database connection. */

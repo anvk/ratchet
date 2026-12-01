@@ -1,9 +1,23 @@
+/** The settings a step may be given where the function asks for it. */
+export interface StepOptions {
+  /** How long a worker may go without a heartbeat before the step is given to another worker. */
+  leaseMs?: number;
+}
+
 /** What a step's function receives when it runs. */
 export interface StepRunContext {
   runId: string;
   stepName: string;
-  /** Always the same for this step of this run. Pass it to anything with side effects. */
+  /** Starts at 1. A step runs again, as the next attempt, when its worker stops sending heartbeats. */
+  attempt: number;
+  /** The same on every attempt of this step. Pass it to anything with side effects. */
   idempotencyKey: string;
+  /**
+   * Fires when the result won't be used: the step was given to another worker,
+   * or its run finished without it. Only a request to stop early; the store
+   * refusing the result is the guarantee.
+   */
+  abortSignal: AbortSignal;
 }
 
 /** The code of one step. */
@@ -24,7 +38,7 @@ export interface WorkflowContext<Input = unknown> {
    * A name may be used once in a run. Steps asked for without waiting in
    * between, as in `Promise.all`, are all asked for together.
    */
-  step<Output>(name: string, fn: StepFunction<Output>): Promise<Output>;
+  step<Output>(name: string, fn: StepFunction<Output>, options?: StepOptions): Promise<Output>;
 }
 
 /**
@@ -46,6 +60,12 @@ export type SavedStep =
   | { status: "failed"; error: string }
   | { status: "open" };
 
+/** A step a function asked for, with the settings it gave. */
+export interface AskedStep {
+  name: string;
+  options: StepOptions;
+}
+
 /**
  * What a workflow function did when run against what is saved.
  *
@@ -59,7 +79,7 @@ export type SavedStep =
 export type Decision =
   | { kind: "completed"; output: unknown }
   | { kind: "failed"; error: string; step?: string }
-  | { kind: "parked"; requested: string[]; waitingOn: string[] };
+  | { kind: "parked"; requested: AskedStep[]; waitingOn: string[] };
 
 /** What a replay needs: the function, and the run it is being replayed for. */
 export interface ReplayRequest<Input = unknown> {
@@ -132,6 +152,10 @@ export interface Claim {
   stepRunId: string;
   /** Used to find the step's code, by running the workflow up to where it asks for this step. */
   stepName: string;
+  /** Starts at 1. With workerId, proves this worker still owns the step. */
+  attempt: number;
+  /** The lease this claim was given, which every heartbeat renews. */
+  leaseMs: number;
   workerId: string;
   runId: string;
   /** The workflow's name, not its id. */
@@ -146,6 +170,7 @@ export interface Claim {
 export interface EventFields {
   /** Step name. Left out for run-level events like run_started. */
   stepName?: string;
+  attempt?: number;
   workerId?: string;
   /** Extra JSON, such as a failed step's error message. */
   detail?: unknown;
@@ -164,8 +189,8 @@ export interface EventFields {
  * for claimable. `completed`: the run succeeds, with that output. `failed`: the
  * run fails, with that error. A run lasts exactly as long as its code, so when
  * it finishes either way, every step it asked for that hasn't finished is
- * skipped, and the result of one that was still running is refused when it
- * comes. Since a run is only ever advanced under its lock, two steps finishing
+ * skipped, and one that was still running is no longer its worker's: its next
+ * heartbeat fails and its result is refused. Since a run is only ever advanced under its lock, two steps finishing
  * at once are seen one after the other, and a step waiting for both is asked
  * for once.
  */
@@ -200,24 +225,34 @@ export interface WorkflowStore {
     workerId: string;
     workflows: WorkflowDefinition[];
     order: ClaimOrder;
+    defaults: StepDefaults;
   }): Promise<Claim | null>;
   /**
    * Records success, then advances the run in the same transaction. With
    * claimNext, the first step that advance makes claimable goes straight to
    * the same worker, so no other worker can take it in between. `completed` is
-   * false if the step is no longer this worker's to finish, because its run
-   * finished without it, and then nothing else happens.
+   * false if the claim is stale: the step was given to another worker, or its
+   * run finished without it. Then nothing else happens.
    */
   completeStep(request: {
     claim: Claim;
     output: unknown;
     claimNext: boolean;
+    defaults: StepDefaults;
     advance: AdvanceRun;
   }): Promise<{ completed: boolean; next: Claim | null }>;
+  /** Pushes a claim's lease forward by its leaseMs. False if this worker no longer owns the step. */
+  extendLease(claim: Claim): Promise<boolean>;
+  /**
+   * Makes every running step whose lease has expired ready again, so another
+   * worker can claim it as the next attempt. Returns how many it found. Safe
+   * to run from several processes at once.
+   */
+  sweepExpiredLeases(): Promise<number>;
   /**
    * Records a failure, then advances the run in the same transaction: its code
    * is handed the failure, and either catches it and carries on or fails the
-   * run. `recorded` is false if the step is no longer this worker's to finish.
+   * run. `recorded` is false if the claim is stale.
    */
   failStep(request: {
     claim: Claim;
@@ -226,6 +261,14 @@ export interface WorkflowStore {
   }): Promise<{ recorded: boolean }>;
   /** Releases connections or file handles. */
   close(): Promise<void>;
+}
+
+/**
+ * The engine-wide values for whatever a step doesn't set itself. The store needs
+ * them to set leases.
+ */
+export interface StepDefaults {
+  leaseMs: number;
 }
 
 /** How an engine instance behaves. */
@@ -238,6 +281,10 @@ export interface WorkflowEngineSettings {
   closeTimeoutMs: number;
   /** How workers choose their next step. See ClaimOrder. */
   claimOrder: ClaimOrder;
+  /** The lease for steps that don't set their own. See StepOptions.leaseMs. */
+  leaseMs: number;
+  /** How often the orchestrator looks for steps whose lease has expired. */
+  sweepIntervalMs: number;
 }
 
 /** A running configuration of the engine: its workflows, its storage and its settings. */
@@ -263,12 +310,17 @@ export interface WorkflowEngine {
    */
   runWorker(options?: { workerId?: string }): Promise<void>;
   /**
+   * Runs the orchestrator until the engine is closed. Every sweepIntervalMs it
+   * makes steps whose worker stopped sending heartbeats ready again.
+   */
+  runOrchestrator(): Promise<void>;
+  /**
    * Stops workers from claiming more steps, waits for the steps they are running
    * for up to closeTimeoutMs, then closes the store. Safe to call more than once.
    *
    * With force, closes without waiting. A step still running when the store
-   * closes can't be interrupted, so its result is lost and the step stays
-   * `running`.
+   * closes can't be interrupted, so its result is lost; once its lease expires,
+   * the orchestrator gives it to another worker.
    */
   close(options?: { force?: boolean }): Promise<void>;
 }

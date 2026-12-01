@@ -108,6 +108,7 @@ export async function getRun(id: string) {
       "sr.name",
       "sr.position",
       "sr.status",
+      "sr.attempt",
       "sr.worker_id",
       "sr.output",
       "sr.error",
@@ -125,7 +126,7 @@ export async function getRun(id: string) {
 export function listRunEvents(runId: string) {
   return db
     .selectFrom("events")
-    .select(["id", "step_name", "type", "worker_id", "detail", "at"])
+    .select(["id", "step_name", "type", "attempt", "worker_id", "detail", "at"])
     .where("run_id", "=", runId)
     .orderBy("id")
     .execute();

@@ -6,6 +6,7 @@ import type {
   ClaimOrder,
   EventFields,
   SavedStep,
+  StepDefaults,
   WorkflowDefinition,
   WorkflowStore,
 } from "../../workflowEngine.types.ts";
@@ -17,6 +18,7 @@ async function emit({
   runId,
   type,
   stepName,
+  attempt,
   workerId,
   detail,
 }: { trx: Tx; runId: string; type: string } & EventFields) {
@@ -26,6 +28,7 @@ async function emit({
       run_id: runId,
       step_name: stepName ?? null,
       type,
+      attempt: attempt ?? null,
       worker_id: workerId ?? null,
       detail: detail === undefined ? null : JSON.stringify(detail),
     })
@@ -125,27 +128,47 @@ async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
   return { rows, saved };
 }
 
+/** A timestamp this many milliseconds from now, by the database's clock. */
+const fromNow = (ms: number) => sql<Date>`now() + (${ms}::int * interval '1 millisecond')`;
+
 /**
- * Gives a ready step to this worker: marks it running, and gathers what the
- * worker needs to find the step's code and run it.
+ * Gives a ready step to this worker: marks it running as the next attempt,
+ * with a lease, and gathers what the worker needs to find the step's code and
+ * run it.
  */
 async function takeStep({
   trx,
   stepRunId,
   workerId,
+  defaults,
 }: {
   trx: Tx;
   stepRunId: string;
   workerId: string;
+  defaults: StepDefaults;
 }): Promise<Claim> {
   const step = await trx
     .updateTable("step_runs")
-    .set({ status: "running", worker_id: workerId, started_at: sql<Date>`now()` })
+    .set((eb) => ({
+      status: "running",
+      attempt: eb("attempt", "+", 1),
+      worker_id: workerId,
+      started_at: sql<Date>`now()`,
+      // The step's own lease, from where the workflow asked for it, or the default.
+      lease_expires_at: sql<Date>`now() + (coalesce(lease_ms, ${defaults.leaseMs}::int) * interval '1 millisecond')`,
+    }))
     .where("id", "=", stepRunId)
-    .returning(["id", "run_id", "name"])
+    .returning(["id", "run_id", "name", "attempt", "lease_ms"])
     .executeTakeFirstOrThrow();
 
-  await emit({ trx, runId: step.run_id, type: "step_claimed", stepName: step.name, workerId });
+  await emit({
+    trx,
+    runId: step.run_id,
+    type: "step_claimed",
+    stepName: step.name,
+    attempt: step.attempt,
+    workerId,
+  });
 
   const run = await trx
     .selectFrom("workflow_runs as r")
@@ -158,6 +181,8 @@ async function takeStep({
   return {
     stepRunId: step.id,
     stepName: step.name,
+    attempt: step.attempt,
+    leaseMs: step.lease_ms ?? defaults.leaseMs,
     workerId,
     runId: step.run_id,
     workflow: run.workflow,
@@ -171,17 +196,19 @@ async function takeStep({
  * picks like `fair` here; its difference is in completeStep.
  *
  * SKIP LOCKED gives each competing worker a different row, with no waiting.
- * The row lock only lasts for this transaction, not while the step runs, so a
- * worker dying mid-step leaves it `running`.
+ * The row lock only lasts for this transaction, not while the step runs. What
+ * the worker holds while it runs is the lease.
  */
 async function claimStep({
   workerId,
   workflows,
   order,
+  defaults,
 }: {
   workerId: string;
   workflows: WorkflowDefinition[];
   order: ClaimOrder;
+  defaults: StepDefaults;
 }): Promise<Claim | null> {
   if (workflows.length === 0) return null;
 
@@ -205,13 +232,14 @@ async function claimStep({
       .executeTakeFirst();
     if (!next) return null;
 
-    return takeStep({ trx, stepRunId: next.id, workerId });
+    return takeStep({ trx, stepRunId: next.id, workerId, defaults });
   });
 }
 
 /**
- * Finishes a step, but only if it is still running on this worker. It isn't if
- * its run finished without it, which skipped it.
+ * Finishes a step, but only if this worker's attempt still owns it. It doesn't
+ * if the step's lease expired and it was made ready again, or if its run
+ * finished without it, which skipped it.
  */
 async function finishOwnedStep({
   trx,
@@ -233,10 +261,12 @@ async function finishOwnedStep({
       output: output === undefined ? null : JSON.stringify(output),
       error: error ?? null,
       finished_at: sql<Date>`now()`,
+      lease_expires_at: null,
     })
     .where("id", "=", claim.stepRunId)
     .where("status", "=", "running")
     .where("worker_id", "=", claim.workerId)
+    .where("attempt", "=", claim.attempt)
     .executeTakeFirst();
   return result.numUpdatedRows === 1n;
 }
@@ -267,13 +297,13 @@ async function lockRun({ trx, runId }: { trx: Tx; runId: string }) {
 
 /**
  * Skips every step of a run that hasn't finished. One that was still running
- * keeps running on its worker, but is no longer `running` here, so its result
- * is refused when it comes. Call it with the run locked.
+ * is no longer `running` here, so its worker's next heartbeat fails and its
+ * result is refused when it comes. Call it with the run locked.
  */
 async function skipUnfinishedSteps({ trx, runId }: { trx: Tx; runId: string }) {
   const steps = await trx
     .updateTable("step_runs")
-    .set({ status: "skipped", finished_at: sql<Date>`now()` })
+    .set({ status: "skipped", finished_at: sql<Date>`now()`, lease_expires_at: null })
     .where("run_id", "=", runId)
     .where("status", "in", ["ready", "running"])
     .returning(["name", "position"])
@@ -290,7 +320,7 @@ async function skipUnfinishedSteps({ trx, runId }: { trx: Tx; runId: string }) {
  * the code asked for them. Call it with the run locked.
  *
  * - The code is waiting for steps: each one it asked for that the run doesn't
- *   have becomes a ready step.
+ *   have becomes a ready step, with the settings it was asked for with.
  * - The code returned: the run succeeds, with what it returned as its output.
  * - The code threw, or broke a rule replaying depends on: the run fails.
  *
@@ -333,10 +363,15 @@ async function applyAdvance({
   if (decision.kind === "parked") {
     let position = rows.reduce((highest, row) => Math.max(highest, row.position), -1);
     const readied: { id: string; name: string }[] = [];
-    for (const name of decision.requested) {
+    for (const { name, options } of decision.requested) {
       const step = await trx
         .insertInto("step_runs")
-        .values({ run_id: runId, name, position: ++position })
+        .values({
+          run_id: runId,
+          name,
+          position: ++position,
+          lease_ms: options.leaseMs ?? null,
+        })
         .returning("id")
         .executeTakeFirstOrThrow();
       await emit({ trx, runId, type: "step_ready", stepName: name });
@@ -419,11 +454,13 @@ async function completeStep({
   claim,
   output,
   claimNext,
+  defaults,
   advance,
 }: {
   claim: Claim;
   output: unknown;
   claimNext: boolean;
+  defaults: StepDefaults;
   advance: AdvanceRun;
 }): Promise<{ completed: boolean; next: Claim | null }> {
   return db.transaction().execute(async (trx) => {
@@ -436,6 +473,7 @@ async function completeStep({
       runId: claim.runId,
       type: "step_succeeded",
       stepName: claim.stepName,
+      attempt: claim.attempt,
       workerId: claim.workerId,
     });
 
@@ -446,7 +484,7 @@ async function completeStep({
     // Still inside this transaction, so no other worker ever sees it ready.
     return {
       completed: true,
-      next: await takeStep({ trx, stepRunId: readied[0].id, workerId: claim.workerId }),
+      next: await takeStep({ trx, stepRunId: readied[0].id, workerId: claim.workerId, defaults }),
     };
   });
 }
@@ -474,12 +512,87 @@ async function failStep({
       runId: claim.runId,
       type: "step_failed",
       stepName: claim.stepName,
+      attempt: claim.attempt,
       workerId: claim.workerId,
       detail: { error },
     });
     await applyAdvance({ trx, runId: claim.runId, advance });
     return { recorded: true };
   });
+}
+
+/** Renews a claim's lease, but only if this worker's attempt still owns the step. */
+async function extendLease(claim: Claim): Promise<boolean> {
+  const result = await db
+    .updateTable("step_runs")
+    .set({ lease_expires_at: fromNow(claim.leaseMs) })
+    .where("id", "=", claim.stepRunId)
+    .where("status", "=", "running")
+    .where("worker_id", "=", claim.workerId)
+    .where("attempt", "=", claim.attempt)
+    .executeTakeFirst();
+  return result.numUpdatedRows === 1n;
+}
+
+/**
+ * Makes running steps whose lease has expired ready again, and returns how
+ * many. The attempt stays as it is, so the next claim bumps it and the old
+ * worker's late result no longer matches.
+ *
+ * Expired steps are found without locking, then handled one by one, each in
+ * its own transaction that locks the step and checks it again: its worker may
+ * have finished or renewed it in between. Several orchestrators can sweep at
+ * once: SKIP LOCKED lets the second pass over a step the first is handling,
+ * and afterwards it is no longer expired.
+ */
+async function sweepExpiredLeases(): Promise<number> {
+  const expired = await db
+    .selectFrom("step_runs")
+    .select("id")
+    .where("status", "=", "running")
+    .where("lease_expires_at", "<", sql<Date>`now()`)
+    .limit(100)
+    .execute();
+
+  let swept = 0;
+  for (const candidate of expired) {
+    const handled = await db.transaction().execute(async (trx) => {
+      const step = await trx
+        .selectFrom("step_runs")
+        .select(["id", "run_id", "name", "attempt", "worker_id"])
+        .where("id", "=", candidate.id)
+        .where("status", "=", "running")
+        .where("lease_expires_at", "<", sql<Date>`now()`)
+        .forUpdate()
+        .skipLocked()
+        .executeTakeFirst();
+      if (!step) return false;
+
+      await emit({
+        trx,
+        runId: step.run_id,
+        type: "step_lease_expired",
+        stepName: step.name,
+        attempt: step.attempt,
+        workerId: step.worker_id ?? undefined,
+      });
+      await trx
+        .updateTable("step_runs")
+        .set({
+          status: "ready",
+          ready_at: sql<Date>`now()`,
+          worker_id: null,
+          started_at: null,
+          lease_expires_at: null,
+        })
+        .where("id", "=", step.id)
+        .execute();
+      await emit({ trx, runId: step.run_id, type: "step_ready", stepName: step.name });
+      return true;
+    });
+    if (handled) swept++;
+  }
+  return swept;
 }
 
 export function createPostgresStore(): WorkflowStore {
@@ -490,6 +603,8 @@ export function createPostgresStore(): WorkflowStore {
     claimStep,
     completeStep,
     failStep,
+    extendLease,
+    sweepExpiredLeases,
     close: () => db.destroy(),
   };
 }

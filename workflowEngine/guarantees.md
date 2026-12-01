@@ -5,7 +5,8 @@ What the engine promises. Each guarantee is backed by a test in
 
 A workflow is code: a function that asks for steps and returns the run's
 output. Workers run that code: the workflow's, to see what it asks for next,
-and the steps'.
+and the steps'. The guarantees about recovering lost steps are kept by the
+orchestrator, so they hold while at least one orchestrator is running.
 
 ## Workflows as code
 
@@ -23,8 +24,8 @@ and the steps'.
 - **A run lasts exactly as long as its workflow's code.** When the code
   returns, the run succeeds with what it returned as its output. When it
   throws, the run fails with that error. Either way the run is over at once:
-  every step it asked for that hasn't finished becomes `skipped`, and the
-  result of one that was still running is refused when it comes.
+  every step it asked for that hasn't finished becomes `skipped`. One that was
+  still running is told at its next heartbeat, and its result is refused.
 - **A step that fails is thrown into the workflow, where it asked for the
   step.** As a `StepFailedError`, with the step's name and message. The
   workflow may catch it and carry on, for example to undo earlier work. If it
@@ -34,7 +35,8 @@ and the steps'.
   the run has saved, or waits on something that isn't a step, the run fails.
   That happens when the code changed under the run without a new `version`, or
   decides on something that isn't saved.
-- **A step needs a name, used once in a run.** Otherwise the run fails.
+- **A step needs a name, used once in a run, and settings that make sense.**
+  Otherwise the run fails.
 - **A step is found by running the workflow up to it.** A worker that claims a
   step runs the workflow's code, with the results saved when it claimed, until
   the code asks for that step, and runs the function given there. If the code
@@ -44,6 +46,19 @@ and the steps'.
 
 - **One worker holds a step at a time.** Competing workers never claim the same
   step.
+- **A step whose worker disappears runs again.** Each claim comes with a lease,
+  which the worker renews with heartbeats while the step runs. When a lease
+  expires (the worker crashed, froze or lost its connection), the orchestrator
+  makes the step ready, and the next claim is a new attempt. So steps run **at
+  least once**: a step whose worker died after doing its work, but before
+  saving the result, does that work again.
+- **A step that lost its lease can't finish it.** Its renewals fail, its
+  `abortSignal` fires, and its result is refused when it comes, because the
+  worker and attempt no longer match.
+- **A step's lease is its own `leaseMs`, or the engine's default.** This holds
+  however the step is claimed, including when a worker takes the next step of
+  its run straight after finishing one.
+- **A lease is swept once,** however many orchestrators are running.
 - **One worker runs a run's code at a time.** Two workers never work out what
   the same run does next at once.
 - **A worker only works on runs it has the same code for.** A run belongs to
@@ -62,8 +77,8 @@ and the steps'.
   the same transaction.
 - **A repeated idempotency key starts one run.** Every request with the same
   key gets the same run's id, even when they race.
-- **A step's idempotency key never changes.** It is `runId:stepName`, for
-  passing to anything with side effects.
+- **A step's idempotency key never changes.** It is `runId:stepName` on every
+  attempt, for passing to anything with side effects.
 - **A worker told to stop finishes the step it is on.** It claims nothing
   more, and the engine closes when the step is saved, or after
   `closeTimeoutMs`.
@@ -73,15 +88,21 @@ and the steps'.
 
 ## Limitations
 
-- **A worker killed mid-step leaves that step `running` for ever.** Nothing
-  notices the worker is gone, so the run never finishes.
-- **Nothing is tried twice.** A step that throws once has failed, and unless
-  the workflow catches that, so has the run.
+- **Lost steps wait for an orchestrator.** With none running, a step whose
+  worker died stays `running`.
+- **A step that keeps losing its worker is tried for ever.** There is no limit
+  on attempts, so a step that crashes its worker every time does so again and
+  again.
+- **A step that blocks the event loop for longer than its lease loses it,**
+  because heartbeats can't run. Give heavy synchronous steps a longer `leaseMs`.
+- **A step that throws isn't tried again.** It has failed, and unless the
+  workflow catches that, so has the run. Only a lost lease runs a step again.
 - **A step can run for as long as it likes.** Nothing cuts it off.
 - **A run can't be stopped or resumed from outside.** It ends when its code
   does.
-- **A skipped step that was running keeps running.** Its worker isn't told the
-  result is no longer wanted; the result is refused when it arrives.
+- **A step can't be forced to stop.** A step that is no longer its worker's is
+  told through its `abortSignal`, at the worker's next heartbeat. Whether it
+  stops early is up to its code; either way its result is refused.
 - **A workflow has rules it must keep.** It may only wait on `ctx`, and it
   must take the same path every time it is run with the same saved results, so
   the clock, random numbers and anything outside the process belong inside a

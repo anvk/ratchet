@@ -5,17 +5,51 @@ import type {
   AdvanceRun,
   Claim,
   Registry,
+  StepDefaults,
   StepRunContext,
   WorkflowEngineSettings,
   WorkflowStore,
 } from "./workflowEngine.types.ts";
+import { stepDefaults } from "./workflowEngine.utils.ts";
 
 /**
- * Runs one claimed step and records whether it succeeded or failed. The step's
- * code is found by running the workflow up to where it asks for this step, with
- * the results the run had saved when the step was claimed. Either way the run
- * is advanced as the result is recorded. Returns the run's next step if the
- * store handed it straight to this worker.
+ * Renews a claim's lease every third of it, until stopped. If a renewal finds
+ * that this worker no longer owns the step, `signal` fires and renewals stop.
+ */
+function startHeartbeat({
+  store,
+  workerId,
+  claim,
+}: {
+  store: WorkflowStore;
+  workerId: string;
+  claim: Claim;
+}) {
+  const leaseLost = new AbortController();
+  const timer = setInterval(() => {
+    store
+      .extendLease(claim)
+      .then((owned) => {
+        if (owned || leaseLost.signal.aborted) return;
+        console.log(
+          `[${workerId}] ${claim.stepName} is no longer this worker's (attempt ${claim.attempt})`,
+        );
+        clearInterval(timer);
+        leaseLost.abort();
+      })
+      // A failed renewal isn't fatal: the next one may work. If they all fail,
+      // the lease expires and the orchestrator gives the step to another worker.
+      .catch((err) => console.error(`[${workerId}] heartbeat failed:`, err));
+  }, claim.leaseMs / 3);
+  return { signal: leaseLost.signal, stop: () => clearInterval(timer) };
+}
+
+/**
+ * Runs one claimed step, sending heartbeats while it runs, and records whether
+ * it succeeded or failed. The step's code is found by running the workflow up
+ * to where it asks for this step, with the results the run had saved when the
+ * step was claimed. Either way the run is advanced as the result is recorded.
+ * Returns the run's next step if the store handed it straight to this worker.
  */
 async function executeStep({
   registry,
@@ -23,6 +57,7 @@ async function executeStep({
   workerId,
   claim,
   claimNext,
+  defaults,
   advance,
 }: {
   registry: Registry;
@@ -30,10 +65,12 @@ async function executeStep({
   workerId: string;
   claim: Claim;
   claimNext: boolean;
+  defaults: StepDefaults;
   advance: AdvanceRun;
 }): Promise<Claim | null> {
   // A worker only claims runs of workflows it has, at the version it has.
   const definition = registry.get(claim.workflow)!;
+  const heartbeat = startHeartbeat({ store, workerId, claim });
   let output: unknown;
   try {
     const fn = await locate({
@@ -46,28 +83,40 @@ async function executeStep({
     const stepContext: StepRunContext = {
       runId: claim.runId,
       stepName: claim.stepName,
+      attempt: claim.attempt,
       idempotencyKey: `${claim.runId}:${claim.stepName}`,
+      abortSignal: heartbeat.signal,
     };
     // Awaited inside the try, so a step that throws before its first await, or
     // returns a plain value, is treated like any other.
     output = await fn(stepContext);
   } catch (err) {
+    heartbeat.stop();
     const message = err instanceof Error ? err.message : String(err);
     const { recorded } = await store.failStep({ claim, error: message, advance });
     if (recorded) console.log(`[${workerId}] ${claim.stepName} failed: ${message}`);
     else logRefused({ workerId, claim });
     return null;
   }
+  heartbeat.stop();
 
-  const { completed, next } = await store.completeStep({ claim, output, claimNext, advance });
+  const { completed, next } = await store.completeStep({
+    claim,
+    output,
+    claimNext,
+    defaults,
+    advance,
+  });
   if (completed) console.log(`[${workerId}] ${claim.stepName} succeeded`);
   else logRefused({ workerId, claim });
   return next;
 }
 
-/** Logs a result the store refused because the run finished without the step. */
+/** Logs a result the store refused because the step is no longer this worker's. */
 function logRefused({ workerId, claim }: { workerId: string; claim: Claim }) {
-  console.log(`[${workerId}] ${claim.stepName} result refused: its run finished without it`);
+  console.log(
+    `[${workerId}] ${claim.stepName} result refused: attempt ${claim.attempt} no longer owns the step`,
+  );
 }
 
 /**
@@ -92,6 +141,7 @@ export async function runWorker({
   workerId?: string;
 }) {
   const { pollMs, errorBackoffMs, claimOrder } = settings;
+  const defaults = stepDefaults(settings);
   const workflows = [...registry.values()];
 
   /** Waits, but wakes up as soon as the worker is told to stop. */
@@ -103,7 +153,7 @@ export async function runWorker({
     try {
       // Advancing comes first: it is quick, and it is what makes steps claimable.
       if (await store.advanceRun({ workflows, advance })) continue;
-      let claim = await store.claimStep({ workerId, workflows, order: claimOrder });
+      let claim = await store.claimStep({ workerId, workflows, order: claimOrder, defaults });
       if (!claim) {
         await wait(pollMs);
         continue;
@@ -111,7 +161,15 @@ export async function runWorker({
       // Sticky workers keep going on the same run, unless they've been told to stop.
       while (claim) {
         const claimNext = claimOrder === "sticky" && !stopSignal.aborted;
-        claim = await executeStep({ registry, store, workerId, claim, claimNext, advance });
+        claim = await executeStep({
+          registry,
+          store,
+          workerId,
+          claim,
+          claimNext,
+          defaults,
+          advance,
+        });
       }
     } catch (err) {
       console.error(`[${workerId}] loop error:`, err instanceof Error ? err.message : err);

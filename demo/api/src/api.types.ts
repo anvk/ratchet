@@ -99,6 +99,8 @@ export interface Step {
   /** The order in which the workflow asked for its steps. */
   position: number;
   status: StepRunStatus;
+  /** How many times the step has been claimed. 0 until a worker takes it. */
+  attempt: number;
   worker_id: string | null;
   output: unknown;
   error: string | null;
@@ -123,12 +125,13 @@ export interface RunDetail {
 /**
  * One entry in a run's history. `type` is one of `run_queued`, `run_started`,
  * `run_succeeded`, `run_failed`, `step_ready`, `step_claimed`,
- * `step_succeeded`, `step_failed` or `step_skipped`.
+ * `step_succeeded`, `step_failed`, `step_skipped` or `step_lease_expired`.
  */
 export interface RunEvent {
   id: string;
   step_name: string | null;
   type: string;
+  attempt: number | null;
   worker_id: string | null;
   detail: unknown;
   at: string;

@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { defineWorkflow } from "../../src/index.ts";
 
 interface PipelineInput {
@@ -22,5 +23,40 @@ export const pipeline = defineWorkflow<PipelineInput>({
   },
 });
 
+interface SlowInput {
+  /** How long the first attempt waits, without blocking the event loop. */
+  waitMs?: number;
+  /** How long the first attempt blocks the event loop, so no heartbeat can run. */
+  blockMs?: number;
+}
+
+/**
+ * A step with a short lease whose first attempt is slow, in one of two ways.
+ * Later attempts finish at once, so a test can tell which attempt won.
+ */
+export const slow = defineWorkflow<SlowInput>({
+  name: "slow",
+  version: "1",
+  async run(ctx) {
+    await ctx.step(
+      "work",
+      async (step) => {
+        if (step.attempt === 1) {
+          if (ctx.input.waitMs) await sleep(ctx.input.waitMs);
+          if (ctx.input.blockMs) {
+            const until = Date.now() + ctx.input.blockMs;
+            while (Date.now() < until) {
+              // Busy, so timers (and heartbeats) can't fire.
+            }
+          }
+        }
+        return { attempt: step.attempt, leaseLost: step.abortSignal.aborted };
+      },
+      { leaseMs: 300 },
+    );
+    await ctx.step("done", () => null);
+  },
+});
+
 /** The workflows the test workers know. */
-export const workflows = [pipeline];
+export const workflows = [pipeline, slow];
