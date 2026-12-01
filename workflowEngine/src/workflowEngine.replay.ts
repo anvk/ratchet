@@ -1,0 +1,173 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { StepFailedError } from "./workflowEngine.errors.ts";
+import type {
+  Decision,
+  ReplayRequest,
+  StepFunction,
+  WorkflowContext,
+} from "./workflowEngine.types.ts";
+
+// Runs a workflow written as a function against the results its run has
+// already saved. Nothing here touches a store or a worker: it takes a plain
+// description of what is saved and returns a plain description of what the
+// function did.
+//
+// A workflow function is run again from the top each time. A step whose result
+// is saved hands that result back at once, without running, so the function
+// moves straight to the first thing it doesn't have yet.
+
+/** A promise that never settles, for a step this replay has no result for. */
+const never = <T>() => new Promise<T>(() => {});
+
+/**
+ * Runs the function as far as it goes on what is saved. Returns every step it
+ * asked for, in order, any name it used twice or left empty, and how it ended,
+ * if it did. `onAsk` is called as each step is asked for, with its code.
+ */
+async function replay<Input>({
+  request,
+  onAsk,
+}: {
+  request: ReplayRequest<Input>;
+  onAsk?: (asked: { name: string; fn: StepFunction }) => void;
+}) {
+  const { run, runId, input, steps } = request;
+  const asked = new Set<string>();
+  const usedTwice = new Set<string>();
+  let unnamed = false;
+
+  const ctx: WorkflowContext<Input> = {
+    runId,
+    input,
+    step<Output>(name: string, fn: StepFunction<Output>) {
+      // Both mistakes are reported once the function has gone as far as it
+      // can, whatever it does with this promise, so catching can't hide them.
+      if (typeof name !== "string" || name.trim() === "") {
+        unnamed = true;
+        return never<Output>();
+      }
+      if (asked.has(name)) {
+        usedTwice.add(name);
+        return never<Output>();
+      }
+      asked.add(name);
+      onAsk?.({ name, fn });
+
+      // Own-property check: a step may be named like something every object has.
+      const saved = Object.hasOwn(steps, name) ? steps[name] : undefined;
+      if (saved?.status === "succeeded") return Promise.resolve(saved.output as Output);
+      if (saved?.status === "failed") {
+        const failed = Promise.reject<Output>(
+          new StepFailedError({ step: name, message: saved.error }),
+        );
+        // The function may ask for a step and only wait for it later, or never.
+        // Without this, Node would treat the rejection as unhandled meanwhile.
+        failed.catch(() => {});
+        return failed;
+      }
+      return never<Output>();
+    },
+  };
+
+  let outcome: { ok: true; output: unknown } | { ok: false; error: unknown } | undefined;
+  // Called through a promise, so a function that throws before its first
+  // await, or isn't async at all, is treated like any other.
+  void Promise.resolve()
+    .then(() => run(ctx))
+    .then(
+      (output) => (outcome = { ok: true, output }),
+      (error: unknown) => (outcome = { ok: false, error }),
+    );
+
+  // Saved results are promises that have already settled, so the function
+  // moves through them in microtasks, all of which run before the next turn of
+  // the event loop. After one turn it has either finished or is waiting on
+  // something that isn't saved.
+  await nextTurn();
+
+  return { asked: [...asked], usedTwice: [...usedTwice], unnamed, outcome };
+}
+
+/**
+ * Runs a workflow function against what its run has saved and says what it
+ * did: finished, failed, or which steps it is waiting for. Runs no step.
+ *
+ * It also checks the function against the two rules replaying depends on, and
+ * fails the run when one is broken:
+ *
+ * - Every step the run has saved must be asked for again. One that isn't means
+ *   the function took a different path this time: its code changed under the
+ *   run, or it decided on something that isn't saved.
+ * - The function may only wait on `ctx`. One that is waiting while everything
+ *   it asked for is saved is waiting on something a replay can't see.
+ *
+ * A step with no name, or a name used twice, fails the run too.
+ */
+export async function advance<Input>(request: ReplayRequest<Input>): Promise<Decision> {
+  const { asked, usedTwice, unnamed, outcome } = await replay({ request });
+  const { steps } = request;
+
+  if (unnamed) return { kind: "failed", error: "A step needs a name" };
+  if (usedTwice.length > 0) {
+    return {
+      kind: "failed",
+      error: `A step name was used more than once: ${usedTwice.join(", ")}`,
+    };
+  }
+
+  const notAskedAgain = Object.keys(steps).filter((name) => !asked.includes(name));
+  if (notAskedAgain.length > 0) {
+    return {
+      kind: "failed",
+      error: `The workflow didn't ask again for steps it asked for before: ${notAskedAgain.join(", ")}`,
+    };
+  }
+
+  if (outcome?.ok) return { kind: "completed", output: outcome.output };
+
+  if (outcome) {
+    const { error } = outcome;
+    return {
+      kind: "failed",
+      error: error instanceof Error ? error.message : String(error),
+      // Set when the function let a step's failure through.
+      ...(error instanceof StepFailedError ? { step: error.step } : {}),
+    };
+  }
+
+  const unfinished = asked.filter(
+    (name) => !Object.hasOwn(steps, name) || steps[name].status === "open",
+  );
+  if (unfinished.length === 0) {
+    return { kind: "failed", error: "The workflow is waiting on something that isn't a step" };
+  }
+  return {
+    kind: "parked",
+    requested: unfinished.filter((name) => !Object.hasOwn(steps, name)),
+    waitingOn: unfinished,
+  };
+}
+
+/**
+ * Finds the code of one step, by running the workflow function against what
+ * is saved until it asks for that step. Returns undefined if it never does,
+ * which means this code has no such step on the path the run has taken.
+ * Nothing is run and nothing is checked: that is `advance`'s job.
+ */
+export async function locate<Input>({
+  request,
+  step,
+}: {
+  request: ReplayRequest<Input>;
+  /** The name of the step to find. */
+  step: string;
+}): Promise<StepFunction | undefined> {
+  let found: StepFunction | undefined;
+  await replay({
+    request,
+    onAsk: ({ name, fn }) => {
+      if (name === step) found ??= fn;
+    },
+  });
+  return found;
+}

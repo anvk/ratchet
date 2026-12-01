@@ -1,1 +1,217 @@
 # ratchet
+
+## Run the demo
+
+You need Node 22 or newer, pnpm 12 and a Docker runtime such as OrbStack.
+
+```sh
+cp .env.example .env
+pnpm install
+pnpm dev
+```
+
+`pnpm dev` starts the demo: Postgres, the API, three workers and the
+dashboard. Open the demo's dashboard at <http://localhost:5173>, pick a
+workflow and press **Start run**.
+
+How the engine works is explained in
+[`docs/how-the-engine-works.md`](docs/how-the-engine-works.md).
+
+```sh
+pnpm test        # engine tests against real Postgres and worker processes
+pnpm typecheck   # TypeScript 7
+pnpm lint        # oxlint, including type-aware rules such as no-floating-promises
+pnpm format      # Prettier
+pnpm check       # typecheck, lint and format check together
+pnpm db:reset    # delete all local data and reapply the schema
+pnpm db:types    # regenerate workflowEngine/src/stores/postgres/db/schema.gen.ts from the database
+```
+
+The example workflows are fake. No real money or payment provider is involved.
+
+## Layout
+
+The engine is one package. Everything in `demo/` is built on it, to show it
+running; none of it is needed to use the engine.
+
+**The engine**
+
+| Path              | What's there                                                                                                                                                            |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workflowEngine/` | Replaying workflow functions, workers, the registry, and the `WorkflowStore` interface, with Postgres in `src/stores/postgres/`. What it promises is in `guarantees.md` |
+| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers                                                                                         |
+
+**Demo only**
+
+| Path              | What's there                                                                                             |
+| ----------------- | -------------------------------------------------------------------------------------------------------- |
+| `demo/workflows/` | Fake payment and greeting workflows, and the processes that run them (`api.ts`, `worker.ts`)             |
+| `demo/api/`       | HTTP API for the dashboard. Reads the engine's tables directly and makes every change through the engine |
+| `demo/client/`    | The dashboard: runs list, live step diagram and event log, driven only by the HTTP API                   |
+
+## Use the engine
+
+### Define a workflow
+
+A workflow is code: an async function that asks for **steps** and returns the
+run's output. A step is a named piece of work, such as a call to another
+service. The engine saves each step's result, so a step that has finished
+never runs again.
+
+```ts
+// stockReport.ts
+import { defineWorkflow, StepFailedError } from "@ratchet/engine";
+
+export interface StockReportInput {
+  ticker: string;
+}
+
+export default defineWorkflow<StockReportInput>({
+  name: "stock-report",
+  version: "1",
+  async run(ctx) {
+    const { ticker } = ctx.input;
+
+    const prices = await ctx.step("fetch-prices", () => fetchPrices(ticker));
+
+    // Ordinary code decides what happens next.
+    if (prices.length === 0) return { ticker, report: null };
+
+    try {
+      const report = await ctx.step("write-report", (step) =>
+        writeReport({ ticker, prices, key: step.idempotencyKey }),
+      );
+      return { ticker, report };
+    } catch (err) {
+      if (!(err instanceof StepFailedError)) throw err;
+      await ctx.step("tell-analyst", () => notifyAnalyst({ ticker, problem: err.message }));
+      return { ticker, report: null };
+    }
+  },
+});
+```
+
+`ctx.step(name, fn)` asks for a step and waits for its result.
+
+- **`fn`** does the work. It gets the run's id, the step's name and an
+  `idempotencyKey` that is always the same for this step of this run.
+- **A step that fails throws** a `StepFailedError` where the workflow asked for
+  it. Catch it to carry on, for example to undo earlier steps. If you don't,
+  the run fails.
+- **Steps asked for together are all ready at once.** Asking for several
+  without waiting in between, as in `Promise.all`, lets different workers take
+  them at the same time.
+
+**How it runs.** The engine runs the function again from the top each time one
+of its steps finishes, handing back the results it has saved. A step whose
+result is saved doesn't run again, so the function goes straight to the first
+thing it doesn't have yet. No worker is held while a run waits: any worker can
+pick it up, and a run survives every worker restarting. A run lasts exactly as
+long as the function: when it returns or throws, the run is over.
+
+**The rules that follow from that.** The function must do the same thing every
+time it is run with the same saved results:
+
+1. Only `await` what `ctx` gives you. No timers or requests outside a step.
+2. Put anything that can differ between two runs inside a step: the clock,
+   random numbers, anything read from outside.
+3. Use each step name once in a run. In a loop, put the counter in the name.
+4. Change `version` when you change the function in a way that runs already in
+   progress couldn't carry on with: a step renamed, removed or asked for in a
+   different order. A run belongs to the version it started on, and only
+   workers with that version work on it. The engine can't see inside the
+   function, so `version` is the only thing that makes a new version.
+
+Where the engine can tell a rule was broken, the run fails and says why; it
+never quietly does something else.
+
+### Create the engine
+
+An engine pairs your workflows with a store, which keeps their state in
+Postgres. Put it in one module that every process imports, so they all agree
+on the workflows and settings:
+
+```ts
+// engine.ts
+import { createWorkflowEngine } from "@ratchet/engine";
+import { createPostgresStore } from "@ratchet/engine/postgres";
+import stockReport from "./stockReport.ts";
+
+export const engine = createWorkflowEngine({
+  workflows: [stockReport],
+  store: createPostgresStore(), // connects to DATABASE_URL
+  settings: { claimOrder: "sticky" }, // all optional; see WorkflowEngineSettings
+});
+```
+
+### Run two kinds of process
+
+They only share the database, so each can run as its own process or
+container.
+
+**Whatever starts runs**, such as your API. `sync()` saves each workflow's
+name and version, which starting a run needs; call it once at startup.
+`startRun` only records the run and returns its id. Workers do the work: this
+process never runs your workflow's code.
+
+```ts
+// api.ts
+import { engine } from "./engine.ts";
+
+await engine.sync();
+
+const runId = await engine.startRun({ workflow: "stock-report", input: { ticker: "AAPL" } });
+```
+
+Give `startRun` an `idempotencyKey` and a repeated request starts nothing: it
+returns the first run's id.
+
+**Workers** run your code, until they're told to stop: the workflow's
+function, to see what it asks for next, and the steps it asks for. Run as many
+as you need; two never get the same step. An idle worker looks for work every
+`pollMs`.
+
+```ts
+// worker.ts
+import { closeOnSignals } from "@ratchet/engine";
+import { engine } from "./engine.ts";
+
+closeOnSignals(engine); // SIGTERM: stop claiming, finish running steps, then exit
+await engine.runWorker();
+await engine.close();
+```
+
+Workers don't call `sync()`.
+
+### Running in containers
+
+- Build both from one image and choose the entry file with the command, so
+  every process runs the same code.
+- Each worker needs a unique id. It defaults to `hostname-pid`, which is
+  unique as long as each container has its own hostname, or pass
+  `runWorker({ workerId })`.
+- Keep `closeTimeoutMs` below the time your platform waits between SIGTERM and
+  killing the process, so a worker can finish the step it is on.
+- Each process keeps up to 10 Postgres connections. Keep processes × 10 under
+  Postgres's `max_connections`.
+
+The `demo/workflows/` folder is a working example of this setup, with the
+dashboard on top.
+
+## Data model
+
+| Table           | Holds                                                                   |
+| --------------- | ----------------------------------------------------------------------- |
+| `workflows`     | One row per version of a workflow, with its `version`                   |
+| `workflow_runs` | One row each time a workflow is started, with the version it started on |
+| `step_runs`     | Each step a run has asked for, and how it went; workers claim from here |
+| `events`        | Append-only history of every state change                               |
+
+The full definition is in
+[`workflowEngine/src/stores/postgres/schema.sql`](workflowEngine/src/stores/postgres/schema.sql). TypeScript types
+are generated from the live database with `kysely-codegen`, so after changing
+the schema run `pnpm db:reset` and then `pnpm db:types`.
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
