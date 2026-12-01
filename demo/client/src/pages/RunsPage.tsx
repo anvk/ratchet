@@ -7,7 +7,7 @@ import { useWorkflows } from "../hooks/queries/useWorkflows";
 import { Age } from "../components/Age";
 import { Elapsed } from "../components/Elapsed";
 import { StatusBadge } from "../components/StatusBadge";
-import { RUN_STATUS_LABELS } from "../constants/statuses";
+import { FAILURE_REASON_LABELS, RUN_STATUS_LABELS } from "../constants/statuses";
 import { URLS } from "../urls";
 import { Button } from "../components/Button";
 import { ErrorMessage } from "../components/ErrorMessage";
@@ -190,6 +190,11 @@ export function RunsPage() {
                 <td className={CELL_CLASSES}>{run.workflow_title}</td>
                 <td className={CELL_CLASSES}>
                   <StatusBadge status={run.status} />
+                  {run.failure_reason && (
+                    <span className="ml-2 text-xs text-muted">
+                      {FAILURE_REASON_LABELS[run.failure_reason]}
+                    </span>
+                  )}
                 </td>
                 <td className={`${CELL_CLASSES} font-mono text-[13px]`}>
                   {run.steps_done}/{run.steps_total}

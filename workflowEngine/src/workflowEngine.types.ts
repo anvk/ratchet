@@ -1,14 +1,20 @@
+import type { FailureReason } from "./workflowEngine.constants.ts";
+
 /** The settings a step may be given where the function asks for it. */
 export interface StepOptions {
   /** How long a worker may go without a heartbeat before the step is given to another worker. */
   leaseMs?: number;
+  /** How many times the step may run, counting the first. */
+  maxAttempts?: number;
+  /** The wait before the first retry, doubling for each one after it. */
+  backoffMs?: number;
 }
 
 /** What a step's function receives when it runs. */
 export interface StepRunContext {
   runId: string;
   stepName: string;
-  /** Starts at 1. A step runs again, as the next attempt, when its worker stops sending heartbeats. */
+  /** Starts at 1. A step runs again, as the next attempt, after it throws or its worker stops sending heartbeats. */
   attempt: number;
   /** The same on every attempt of this step. Pass it to anything with side effects. */
   idempotencyKey: string;
@@ -30,7 +36,7 @@ export interface WorkflowContext<Input = unknown> {
   input: Input;
   /**
    * Asks for a step. If the run has already saved this step's output, that
-   * output comes back and `fn` is not called. If the step failed, a
+   * output comes back and `fn` is not called. If the step failed for good, a
    * StepFailedError is thrown here, which the function may catch. Otherwise
    * the promise doesn't settle in this replay: the function waits here until
    * it is run again with the step's result.
@@ -52,12 +58,12 @@ export type WorkflowFunction<Input = unknown, Output = unknown> = (
 ) => Promise<Output> | Output;
 
 /**
- * What a run has saved about one step: its output, the error it failed with,
- * or `open` for a step the function asked for that hasn't finished.
+ * What a run has saved about one step: its output, why it failed for good, or
+ * `open` for a step the function asked for that hasn't finished.
  */
 export type SavedStep =
   | { status: "succeeded"; output: unknown }
-  | { status: "failed"; error: string }
+  | { status: "failed"; reason: FailureReason; error: string }
   | { status: "open" };
 
 /** A step a function asked for, with the settings it gave. */
@@ -78,7 +84,7 @@ export interface AskedStep {
  */
 export type Decision =
   | { kind: "completed"; output: unknown }
-  | { kind: "failed"; error: string; step?: string }
+  | { kind: "failed"; reason: FailureReason; error: string; step?: string }
   | { kind: "parked"; requested: AskedStep[]; waitingOn: string[] };
 
 /** What a replay needs: the function, and the run it is being replayed for. */
@@ -187,7 +193,7 @@ export interface EventFields {
  * **Advancing** a run means: with the run locked, hand everything it has saved
  * to an AdvanceRun and act on the decision. `parked`: make each step it asked
  * for claimable. `completed`: the run succeeds, with that output. `failed`: the
- * run fails, with that error. A run lasts exactly as long as its code, so when
+ * run fails, for that reason. A run lasts exactly as long as its code, so when
  * it finishes either way, every step it asked for that hasn't finished is
  * skipped, and one that was still running is no longer its worker's: its next
  * heartbeat fails and its result is refused. Since a run is only ever advanced under its lock, two steps finishing
@@ -211,15 +217,16 @@ export interface WorkflowStore {
   /**
    * Advances a run that is marked for it and belongs to one of these
    * workflows, and returns whether there was one. Only a run of a version in
-   * `workflows` is taken, and two workers never advance the same run at once.
-   * If `advance` throws, nothing changes and the run stays marked.
+   * `workflows` is taken, and two processes never advance the same run at
+   * once. If `advance` throws, nothing changes and the run stays marked.
    */
   advanceRun(request: { workflows: WorkflowDefinition[]; advance: AdvanceRun }): Promise<boolean>;
   /**
    * Claims a ready step belonging to one of these workflows, choosing by order,
    * or returns null if there is none. Only runs started on the same version of
    * a workflow count, so a worker never runs a step with code the run didn't
-   * start on. Two workers must never receive the same step.
+   * start on. A step waiting to retry isn't claimable until its backoff is
+   * over. Two workers must never receive the same step.
    */
   claimStep(request: {
     workerId: string;
@@ -245,30 +252,50 @@ export interface WorkflowStore {
   extendLease(claim: Claim): Promise<boolean>;
   /**
    * Makes every running step whose lease has expired ready again, so another
-   * worker can claim it as the next attempt. Returns how many it found. Safe
-   * to run from several processes at once.
+   * worker can claim it as the next attempt, or fails the step for good if it
+   * has no attempts left and marks its run to be advanced. Returns how many it
+   * found. Safe to run from several processes at once.
    */
-  sweepExpiredLeases(): Promise<number>;
+  sweepExpiredLeases(request: { defaults: StepDefaults }): Promise<number>;
   /**
-   * Records a failure, then advances the run in the same transaction: its code
-   * is handed the failure, and either catches it and carries on or fails the
-   * run. `recorded` is false if the claim is stale.
+   * Records a failure. If `final` is null and the step has attempts left, the
+   * step becomes ready again after a backoff (`retryInMs`). Otherwise it fails
+   * for good, with `failureReason` saying why, and the run is advanced in the
+   * same transaction: its code is handed the failure, and either catches it and
+   * carries on or fails the run. `recorded` is false if the claim is stale.
    */
   failStep(request: {
     claim: Claim;
     error: string;
+    final: FinalFailure | null;
+    defaults: StepDefaults;
     advance: AdvanceRun;
-  }): Promise<{ recorded: boolean }>;
+  }): Promise<{
+    recorded: boolean;
+    retryInMs: number | null;
+    failureReason: FailureReason | null;
+  }>;
   /** Releases connections or file handles. */
   close(): Promise<void>;
 }
 
 /**
+ * Why a worker knows a failure must not be retried: the step threw a
+ * NonRetryableError, or the workflow's code never asked for the step when the
+ * worker ran it to find the step's code. The store works out the other reasons
+ * itself.
+ */
+export type FinalFailure = Extract<FailureReason, "non_retryable" | "unknown_step">;
+
+/**
  * The engine-wide values for whatever a step doesn't set itself. The store needs
- * them to set leases.
+ * them to set leases, schedule retries and cap attempts.
  */
 export interface StepDefaults {
   leaseMs: number;
+  maxAttempts: number;
+  backoffMs: number;
+  maxBackoffMs: number;
 }
 
 /** How an engine instance behaves. */
@@ -285,6 +312,12 @@ export interface WorkflowEngineSettings {
   leaseMs: number;
   /** How often the orchestrator looks for steps whose lease has expired. */
   sweepIntervalMs: number;
+  /** How many times a step may run, for steps that don't set their own. See StepOptions.maxAttempts. */
+  maxAttempts: number;
+  /** The first retry's wait, for steps that don't set their own. See StepOptions.backoffMs. */
+  backoffMs: number;
+  /** The longest a retry ever waits, however many attempts came before. */
+  maxBackoffMs: number;
 }
 
 /** A running configuration of the engine: its workflows, its storage and its settings. */
@@ -311,7 +344,8 @@ export interface WorkflowEngine {
   runWorker(options?: { workerId?: string }): Promise<void>;
   /**
    * Runs the orchestrator until the engine is closed. Every sweepIntervalMs it
-   * makes steps whose worker stopped sending heartbeats ready again.
+   * makes steps whose worker stopped sending heartbeats ready again, or fails
+   * them for good if they have no attempts left.
    */
   runOrchestrator(): Promise<void>;
   /**

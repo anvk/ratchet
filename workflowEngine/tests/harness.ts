@@ -22,7 +22,12 @@ const SCHEMA = fileURLToPath(new URL("../src/stores/postgres/schema.sql", import
 export const store = createPostgresStore();
 
 /** Engine defaults for tests that call the store by hand, with a long lease. */
-export const defaults: StepDefaults = { leaseMs: 60_000 };
+export const defaults: StepDefaults = {
+  leaseMs: 60_000,
+  maxAttempts: 3,
+  backoffMs: 1000,
+  maxBackoffMs: 30_000,
+};
 
 /**
  * What an engine gives the store to run a workflow's code with, for tests that

@@ -176,8 +176,8 @@ test("a swept step can't be renewed or finished by the worker that lost it", asy
     .where("id", "=", claim.stepRunId)
     .execute();
   // The orchestrator may sweep it first, which is just as good.
-  await store.sweepExpiredLeases();
-  assert.equal(await store.sweepExpiredLeases(), 0, "a step is swept once");
+  await store.sweepExpiredLeases({ defaults });
+  assert.equal(await store.sweepExpiredLeases({ defaults }), 0, "a step is swept once");
 
   const step = await db
     .selectFrom("step_runs")

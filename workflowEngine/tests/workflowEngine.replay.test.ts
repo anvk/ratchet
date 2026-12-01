@@ -7,6 +7,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   advance,
   locate,
+  NonRetryableError,
   StepFailedError,
   type ReplayRequest,
   type SavedStep,
@@ -25,7 +26,11 @@ function requestFor<Input>(
 
 const succeeded = (output: unknown): SavedStep => ({ status: "succeeded", output });
 const open: SavedStep = { status: "open" };
-const failed = (error = "boom"): SavedStep => ({ status: "failed", error });
+const failed = (error = "boom"): SavedStep => ({
+  status: "failed",
+  reason: "attempts_exhausted",
+  error,
+});
 
 /** A step function that must never be called: replaying runs no step. */
 const mustNotRun = () => {
@@ -118,18 +123,23 @@ test("steps asked for together are requested together, and the function goes on 
   );
 });
 
-test("a failed step throws where it was asked for, and uncaught it fails the run", async () => {
+test("a step that failed for good throws where it was asked for, and uncaught it fails the run for the step's reason", async () => {
   const decision = await advance(
     requestFor(
       async (ctx) => {
         await ctx.step("charge", mustNotRun);
         await ctx.step("ship", mustNotRun);
       },
-      { charge: failed("card declined") },
+      { charge: { status: "failed", reason: "lost_worker", error: "Lost its worker" } },
     ),
   );
 
-  assert.deepEqual(decision, { kind: "failed", error: "card declined", step: "charge" });
+  assert.deepEqual(decision, {
+    kind: "failed",
+    reason: "lost_worker",
+    error: "Lost its worker",
+    step: "charge",
+  });
 });
 
 test("a function can catch a step's failure and carry on", async () => {
@@ -152,6 +162,7 @@ test("a function can catch a step's failure and carry on", async () => {
   });
   assert.ok(caught instanceof StepFailedError);
   assert.equal(caught.step, "charge");
+  assert.equal(caught.reason, "attempts_exhausted");
   assert.equal(caught.message, "card declined");
 
   assert.deepEqual(await advance(requestFor(run, { charge: failed(), refund: succeeded(null) })), {
@@ -160,14 +171,22 @@ test("a function can catch a step's failure and carry on", async () => {
   });
 });
 
-test("a function's own error fails the run", async () => {
+test("a function's own error fails the run: non_retryable for a NonRetryableError, workflow_error for anything else", async () => {
+  assert.deepEqual(
+    await advance(
+      requestFor(async () => {
+        throw new NonRetryableError("Rejected by the reviewer");
+      }),
+    ),
+    { kind: "failed", reason: "non_retryable", error: "Rejected by the reviewer" },
+  );
   assert.deepEqual(
     await advance(
       requestFor(async () => {
         throw new TypeError("x is not a function");
       }),
     ),
-    { kind: "failed", error: "x is not a function" },
+    { kind: "failed", reason: "workflow_error", error: "x is not a function" },
   );
   // Thrown before any await, by a function that isn't async.
   assert.deepEqual(
@@ -176,7 +195,7 @@ test("a function's own error fails the run", async () => {
         throw "not even an Error"; // oxlint-disable-line no-throw-literal
       }),
     ),
-    { kind: "failed", error: "not even an Error" },
+    { kind: "failed", reason: "workflow_error", error: "not even an Error" },
   );
 });
 
@@ -216,6 +235,7 @@ test("a step name used twice fails the run, even if the function catches everyth
 
   assert.deepEqual(decision, {
     kind: "failed",
+    reason: "workflow_error",
     error: "A step name was used more than once: same",
   });
 });
@@ -224,6 +244,7 @@ test("a step without a name fails the run", async () => {
   for (const name of ["", "  ", undefined as unknown as string]) {
     assert.deepEqual(await advance(requestFor(async (ctx) => ctx.step(name, mustNotRun))), {
       kind: "failed",
+      reason: "workflow_error",
       error: "A step needs a name",
     });
   }
@@ -250,18 +271,25 @@ test("a step is requested with the settings the function gave it", async () => {
 });
 
 test("a step with settings that make no sense fails the run", async () => {
-  for (const leaseMs of [0, -5, 1.5]) {
-    const decision = await advance(
-      requestFor(async (ctx) => ctx.step("only", mustNotRun, { leaseMs })),
-    );
-    assert.deepEqual(decision, {
-      kind: "failed",
-      error: "Step only needs a whole, positive leaseMs",
-    });
-  }
+  const decision = await advance(
+    requestFor(async (ctx) => {
+      await Promise.all([
+        ctx.step("a", mustNotRun, { maxAttempts: 0 }),
+        ctx.step("b", mustNotRun, { backoffMs: -1, leaseMs: 1.5 }),
+        ctx.step("c", mustNotRun, { backoffMs: 0, leaseMs: 1, maxAttempts: 1 }),
+      ]);
+    }),
+  );
+
+  assert.deepEqual(decision, {
+    kind: "failed",
+    reason: "workflow_error",
+    error:
+      "Step a needs a whole, positive maxAttempts; Step b needs a whole, positive leaseMs; Step b needs a whole backoffMs of 0 or more",
+  });
 });
 
-test("a function that doesn't ask again for a saved step fails the run", async () => {
+test("a function that doesn't ask again for a saved step fails the run as nondeterministic", async () => {
   // The run saved "old-name"; the code now calls the step something else.
   const decision = await advance(
     requestFor(async (ctx) => ctx.step("new-name", mustNotRun), { "old-name": succeeded(1) }),
@@ -269,6 +297,7 @@ test("a function that doesn't ask again for a saved step fails the run", async (
 
   assert.deepEqual(decision, {
     kind: "failed",
+    reason: "nondeterministic",
     error: "The workflow didn't ask again for steps it asked for before: old-name",
   });
 });
@@ -296,11 +325,12 @@ test("a function whose path depends on which step finished first is caught", asy
   );
   assert.deepEqual(second, {
     kind: "failed",
+    reason: "nondeterministic",
     error: "The workflow didn't ask again for steps it asked for before: after-slow",
   });
 });
 
-test("a function waiting on something that isn't a step fails the run", async () => {
+test("a function waiting on something that isn't a step fails the run as nondeterministic", async () => {
   const decision = await advance(
     requestFor(
       async (ctx) => {
@@ -313,6 +343,7 @@ test("a function waiting on something that isn't a step fails the run", async ()
 
   assert.deepEqual(decision, {
     kind: "failed",
+    reason: "nondeterministic",
     error: "The workflow is waiting on something that isn't a step",
   });
 });

@@ -36,10 +36,10 @@ running; none of it is needed to use the engine.
 
 **The engine**
 
-| Path              | What's there                                                                                                                                                                                      |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workflowEngine/` | Replaying workflow functions, workers, the orchestrator, leases, the registry, and the `WorkflowStore` interface, with Postgres in `src/stores/postgres/`. What it promises is in `guarantees.md` |
-| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers                                                                                                                   |
+| Path              | What's there                                                                                                                                                                                               |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workflowEngine/` | Replaying workflow functions, workers, the orchestrator, leases, retries, the registry, and the `WorkflowStore` interface, with Postgres in `src/stores/postgres/`. What it promises is in `guarantees.md` |
+| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers                                                                                                                            |
 
 **Demo only**
 
@@ -56,7 +56,8 @@ running; none of it is needed to use the engine.
 A workflow is code: an async function that asks for **steps** and returns the
 run's output. A step is a named piece of work, such as a call to another
 service. The engine saves each step's result, so a step that has finished
-never runs again, and gives a step to another worker if its worker dies.
+never runs again, retries a step that throws, and gives a step to another
+worker if its worker dies.
 
 ```ts
 // stockReport.ts
@@ -72,8 +73,8 @@ export default defineWorkflow<StockReportInput>({
   async run(ctx) {
     const { ticker } = ctx.input;
 
-    // A slow call that can't send heartbeats gets a longer lease than the default.
-    const prices = await ctx.step("fetch-prices", () => fetchPrices(ticker), { leaseMs: 60_000 });
+    // A flaky source gets more tries than the default three.
+    const prices = await ctx.step("fetch-prices", () => fetchPrices(ticker), { maxAttempts: 5 });
 
     // Ordinary code decides what happens next.
     if (prices.length === 0) return { ticker, report: null };
@@ -97,14 +98,18 @@ export default defineWorkflow<StockReportInput>({
 - **`fn`** does the work. It gets the step's `attempt`, an `idempotencyKey`
   that is the same on every attempt, and an `abortSignal` that fires when the
   result won't be used.
-- **`options`** has one setting, the step's own `leaseMs`, which falls back to
-  the engine's.
-- **A step can run more than once.** If its worker stops sending heartbeats,
-  the step is given to another worker as the next attempt. So a step must be
-  safe to repeat: pass its `idempotencyKey` to anything with side effects.
-- **A step that fails throws** a `StepFailedError` where the workflow asked for
-  it. Catch it to carry on, for example to undo earlier steps. If you don't,
-  the run fails.
+- **`options`** are the step's own `leaseMs`, `maxAttempts` and `backoffMs`.
+  Each falls back to the engine's setting.
+- **A step that throws is tried again,** after a wait that doubles each time,
+  until it has used its `maxAttempts`. Throw a `NonRetryableError` for a
+  decision that asking again won't change, such as a declined payment: the
+  step then fails at once.
+- **A step can run more than once.** A retry, or a worker that stopped sending
+  heartbeats, runs the step again as the next attempt. So a step must be safe
+  to repeat: pass its `idempotencyKey` to anything with side effects.
+- **A step that fails for good throws** a `StepFailedError` where the workflow
+  asked for it, with a `reason`. Catch it to carry on, for example to undo
+  earlier steps. If you don't, the run fails for the step's reason.
 - **Steps asked for together are all ready at once.** Asking for several
   without waiting in between, as in `Promise.all`, lets different workers take
   them at the same time.
@@ -129,8 +134,8 @@ time it is run with the same saved results:
    workers with that version work on it. The engine can't see inside the
    function, so `version` is the only thing that makes a new version.
 
-Where the engine can tell a rule was broken, the run fails and says why; it
-never quietly does something else.
+Where the engine can tell a rule was broken, the run fails with
+`nondeterministic` or `workflow_error`; it never quietly does something else.
 
 ### Create the engine
 
@@ -190,7 +195,8 @@ await engine.close();
 
 **One orchestrator**, which must be running: it is the only process that
 recovers lost steps. It gives a step to another worker when its worker stops
-sending heartbeats, for example because it crashed.
+sending heartbeats, for example because it crashed, and fails a step that has
+lost its worker on every attempt it had.
 
 ```ts
 // orchestrator.ts

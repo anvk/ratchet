@@ -1,10 +1,13 @@
 import { sql } from "kysely";
 import { db, type Tx } from "./db/index.ts";
+import { retryDelayMs } from "../../workflowEngine.utils.ts";
+import type { FailureReason } from "../../workflowEngine.constants.ts";
 import type {
   AdvanceRun,
   Claim,
   ClaimOrder,
   EventFields,
+  FinalFailure,
   SavedStep,
   StepDefaults,
   WorkflowDefinition,
@@ -113,17 +116,18 @@ async function startRun({
 async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
   const rows = await trx
     .selectFrom("step_runs")
-    .select(["name", "status", "output", "error", "position"])
+    .select(["name", "status", "output", "error", "failure_reason", "position"])
     .where("run_id", "=", runId)
     .orderBy("position")
     .execute();
   const saved: Record<string, SavedStep> = {};
   for (const row of rows) {
     if (row.status === "succeeded") saved[row.name] = { status: "succeeded", output: row.output };
-    else if (row.status === "failed")
-      saved[row.name] = { status: "failed", error: row.error ?? "" };
-    else if (row.status === "ready" || row.status === "running")
+    else if (row.status === "failed") {
+      saved[row.name] = { status: "failed", reason: row.failure_reason!, error: row.error ?? "" };
+    } else if (row.status === "ready" || row.status === "running") {
       saved[row.name] = { status: "open" };
+    }
   }
   return { rows, saved };
 }
@@ -219,6 +223,8 @@ async function claimStep({
       .innerJoin("workflows as w", "w.id", "r.workflow_id")
       .select("sr.id")
       .where("sr.status", "=", "ready")
+      // A step waiting to retry is ready, but not until its backoff is over.
+      .where("sr.ready_at", "<=", sql<Date>`now()`)
       // A worker never runs a step of a run started on code it doesn't have.
       .where(versionIn(workflows));
     if (order === "oldest-run-first") query = query.orderBy("r.created_at").orderBy("r.id");
@@ -247,12 +253,14 @@ async function finishOwnedStep({
   status,
   output,
   error,
+  failureReason,
 }: {
   trx: Tx;
   claim: Claim;
   status: "succeeded" | "failed";
   output?: unknown;
   error?: string;
+  failureReason?: FailureReason;
 }): Promise<boolean> {
   const result = await trx
     .updateTable("step_runs")
@@ -260,6 +268,7 @@ async function finishOwnedStep({
       status,
       output: output === undefined ? null : JSON.stringify(output),
       error: error ?? null,
+      failure_reason: failureReason ?? null,
       finished_at: sql<Date>`now()`,
       lease_expires_at: null,
     })
@@ -272,7 +281,7 @@ async function finishOwnedStep({
 }
 
 /**
- * Locks a run's row until the transaction ends. Recording a step's result
+ * Locks a run's row until the transaction ends. Every change to a run's steps
  * takes this lock first, and so does every advance, so two steps of one run
  * finishing at the same moment take turns, and the second one's advance sees
  * the first as finished. The order everywhere is the run's lock, then its
@@ -322,7 +331,8 @@ async function skipUnfinishedSteps({ trx, runId }: { trx: Tx; runId: string }) {
  * - The code is waiting for steps: each one it asked for that the run doesn't
  *   have becomes a ready step, with the settings it was asked for with.
  * - The code returned: the run succeeds, with what it returned as its output.
- * - The code threw, or broke a rule replaying depends on: the run fails.
+ * - The code threw, or broke a rule replaying depends on: the run fails, for
+ *   the reason the decision gives.
  *
  * A run lasts exactly as long as its code. When it finishes either way, every
  * step that hasn't finished is skipped.
@@ -371,6 +381,8 @@ async function applyAdvance({
           name,
           position: ++position,
           lease_ms: options.leaseMs ?? null,
+          max_attempts: options.maxAttempts ?? null,
+          backoff_ms: options.backoffMs ?? null,
         })
         .returning("id")
         .executeTakeFirstOrThrow();
@@ -396,24 +408,47 @@ async function applyAdvance({
   } else {
     await trx
       .updateTable("workflow_runs")
-      .set({ status: "failed", error: decision.error, finished_at: sql<Date>`now()` })
+      .set({
+        status: "failed",
+        error: decision.error,
+        failure_reason: decision.reason,
+        finished_at: sql<Date>`now()`,
+      })
       .where("id", "=", runId)
       .execute();
     await emit({
       trx,
       runId,
       type: "run_failed",
-      detail: { step: decision.step, error: decision.error },
+      detail: { step: decision.step, error: decision.error, failureReason: decision.reason },
     });
   }
   return [];
 }
 
 /**
+ * Marks a run as needing its workflow's code run again. For changes made where
+ * that code can't be run: by a process that isn't a worker, such as the
+ * orchestrator.
+ */
+async function markForAdvance({ trx, runId }: { trx: Tx; runId: string }) {
+  await trx
+    .updateTable("workflow_runs")
+    .set({ advance_at: sql<Date>`clock_timestamp()` })
+    .where("id", "=", runId)
+    .execute();
+}
+
+/**
  * Advances one run that is marked for it and is of a version in `workflows`,
- * and returns whether there was such a run. The run is locked as it is picked,
- * and one that another worker holds is passed over, so two workers never run
- * the same run's code at once.
+ * and returns whether there was such a run.
+ *
+ * The run is locked as it is picked, and one that another transaction holds is
+ * passed over, so workers spread over the marked runs instead of queueing for
+ * one. Whoever holds a run may not be advancing it, though: a retry being
+ * scheduled or a lease being swept holds it too. So if every marked run is
+ * held, this waits for one of them, and then advances it if it is still marked.
+ * It returns true either way, since there was work, and the caller looks again.
  */
 async function advanceRun({
   workflows,
@@ -425,19 +460,31 @@ async function advanceRun({
   if (workflows.length === 0) return false;
 
   return db.transaction().execute(async (trx) => {
-    const next = await trx
-      .selectFrom("workflow_runs as r")
-      .innerJoin("workflows as w", "w.id", "r.workflow_id")
-      .select("r.id")
-      .where("r.advance_at", "is not", null)
-      .where(versionIn(workflows))
-      .orderBy("r.advance_at")
-      .orderBy("r.id")
-      .limit(1)
-      .forNoKeyUpdate("r")
-      .skipLocked()
-      .executeTakeFirst();
-    if (!next) return false;
+    const marked = () =>
+      trx
+        .selectFrom("workflow_runs as r")
+        .innerJoin("workflows as w", "w.id", "r.workflow_id")
+        .select("r.id")
+        .where("r.advance_at", "is not", null)
+        .where(versionIn(workflows))
+        .orderBy("r.advance_at")
+        .orderBy("r.id")
+        .limit(1);
+    let next = await marked().forNoKeyUpdate("r").skipLocked().executeTakeFirst();
+    if (!next) {
+      const held = await marked().executeTakeFirst();
+      if (!held) return false;
+      // Waits for the holder. Postgres then checks advance_at again, and finds
+      // no row if the holder advanced the run itself.
+      next = await trx
+        .selectFrom("workflow_runs as r")
+        .select("r.id")
+        .where("r.id", "=", held.id)
+        .where("r.advance_at", "is not", null)
+        .forNoKeyUpdate()
+        .executeTakeFirst();
+      if (!next) return true;
+    }
 
     await applyAdvance({ trx, runId: next.id, advance });
     return true;
@@ -490,22 +537,93 @@ async function completeStep({
 }
 
 /**
- * Records a step's failure, then advances its run in the same transaction: its
- * code is handed the failure, and either catches it or fails the run.
+ * A step's own retry settings, from where the workflow asked for it, or the
+ * defaults.
+ */
+async function retryPolicy({
+  trx,
+  stepRunId,
+  defaults,
+}: {
+  trx: Tx;
+  stepRunId: string;
+  defaults: StepDefaults;
+}) {
+  const step = await trx
+    .selectFrom("step_runs")
+    .select(["max_attempts", "backoff_ms"])
+    .where("id", "=", stepRunId)
+    .executeTakeFirstOrThrow();
+  return {
+    maxAttempts: step.max_attempts ?? defaults.maxAttempts,
+    backoffMs: step.backoff_ms ?? defaults.backoffMs,
+  };
+}
+
+/**
+ * Records a step's failure. A failure that isn't final, with attempts left,
+ * makes the step ready again once its backoff has passed. Anything else fails
+ * the step for good and advances the run in the same transaction: its code is
+ * handed the failure, and either catches it or fails the run. Returns recorded:
+ * false if this worker no longer owns the step.
  */
 async function failStep({
   claim,
   error,
+  final,
+  defaults,
   advance,
 }: {
   claim: Claim;
   error: string;
+  final: FinalFailure | null;
+  defaults: StepDefaults;
   advance: AdvanceRun;
-}): Promise<{ recorded: boolean }> {
+}): Promise<{ recorded: boolean; retryInMs: number | null; failureReason: FailureReason | null }> {
   return db.transaction().execute(async (trx) => {
     await lockRun({ trx, runId: claim.runId });
-    if (!(await finishOwnedStep({ trx, claim, status: "failed", error }))) {
-      return { recorded: false };
+    const policy = await retryPolicy({ trx, stepRunId: claim.stepRunId, defaults });
+
+    if (!final && claim.attempt < policy.maxAttempts) {
+      const retryInMs = retryDelayMs({
+        attempt: claim.attempt,
+        backoffMs: policy.backoffMs,
+        maxBackoffMs: defaults.maxBackoffMs,
+      });
+      // The same ownership check as finishOwnedStep, since the step stays open.
+      const result = await trx
+        .updateTable("step_runs")
+        .set({
+          status: "ready",
+          ready_at: fromNow(retryInMs),
+          error,
+          worker_id: null,
+          started_at: null,
+          lease_expires_at: null,
+        })
+        .where("id", "=", claim.stepRunId)
+        .where("status", "=", "running")
+        .where("worker_id", "=", claim.workerId)
+        .where("attempt", "=", claim.attempt)
+        .executeTakeFirst();
+      if (result.numUpdatedRows !== 1n) {
+        return { recorded: false, retryInMs: null, failureReason: null };
+      }
+      await emit({
+        trx,
+        runId: claim.runId,
+        type: "step_retry_scheduled",
+        stepName: claim.stepName,
+        attempt: claim.attempt,
+        workerId: claim.workerId,
+        detail: { error, retryInMs },
+      });
+      return { recorded: true, retryInMs, failureReason: null };
+    }
+
+    const failureReason = final ?? "attempts_exhausted";
+    if (!(await finishOwnedStep({ trx, claim, status: "failed", error, failureReason }))) {
+      return { recorded: false, retryInMs: null, failureReason: null };
     }
     await emit({
       trx,
@@ -514,10 +632,10 @@ async function failStep({
       stepName: claim.stepName,
       attempt: claim.attempt,
       workerId: claim.workerId,
-      detail: { error },
+      detail: { error, failureReason },
     });
     await applyAdvance({ trx, runId: claim.runId, advance });
-    return { recorded: true };
+    return { recorded: true, retryInMs: null, failureReason };
   });
 }
 
@@ -535,20 +653,20 @@ async function extendLease(claim: Claim): Promise<boolean> {
 }
 
 /**
- * Makes running steps whose lease has expired ready again, and returns how
- * many. The attempt stays as it is, so the next claim bumps it and the old
- * worker's late result no longer matches.
+ * Makes running steps whose lease has expired ready again, or fails them for
+ * good if they have no attempts left and marks their run to be advanced.
+ * Returns how many it handled. The attempt stays as it is, so the next claim
+ * bumps it and the old worker's late result no longer matches.
  *
- * Expired steps are found without locking, then handled one by one, each in
- * its own transaction that locks the step and checks it again: its worker may
- * have finished or renewed it in between. Several orchestrators can sweep at
- * once: SKIP LOCKED lets the second pass over a step the first is handling,
- * and afterwards it is no longer expired.
+ * Expired steps are found without locking, then handled one by one, each in its
+ * own transaction that locks the run before the step, like every other change.
+ * Several orchestrators can sweep at once: whoever comes second finds the step
+ * no longer expired and leaves it.
  */
-async function sweepExpiredLeases(): Promise<number> {
+async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Promise<number> {
   const expired = await db
     .selectFrom("step_runs")
-    .select("id")
+    .select(["id", "run_id"])
     .where("status", "=", "running")
     .where("lease_expires_at", "<", sql<Date>`now()`)
     .limit(100)
@@ -557,6 +675,9 @@ async function sweepExpiredLeases(): Promise<number> {
   let swept = 0;
   for (const candidate of expired) {
     const handled = await db.transaction().execute(async (trx) => {
+      await lockRun({ trx, runId: candidate.run_id });
+      // Checked again under the lock: its worker may have finished or renewed
+      // it since, or another orchestrator may have swept it.
       const step = await trx
         .selectFrom("step_runs")
         .select(["id", "run_id", "name", "attempt", "worker_id"])
@@ -564,18 +685,48 @@ async function sweepExpiredLeases(): Promise<number> {
         .where("status", "=", "running")
         .where("lease_expires_at", "<", sql<Date>`now()`)
         .forUpdate()
-        .skipLocked()
         .executeTakeFirst();
       if (!step) return false;
 
+      const workerId = step.worker_id ?? undefined;
       await emit({
         trx,
         runId: step.run_id,
         type: "step_lease_expired",
         stepName: step.name,
         attempt: step.attempt,
-        workerId: step.worker_id ?? undefined,
+        workerId,
       });
+
+      const { maxAttempts } = await retryPolicy({ trx, stepRunId: step.id, defaults });
+      if (step.attempt >= maxAttempts) {
+        // A step that keeps losing its worker (crashing it, say) stops here.
+        const error = `Lost its worker on attempt ${step.attempt} of ${maxAttempts}`;
+        await trx
+          .updateTable("step_runs")
+          .set({
+            status: "failed",
+            error,
+            failure_reason: "lost_worker",
+            finished_at: sql<Date>`now()`,
+            lease_expires_at: null,
+          })
+          .where("id", "=", step.id)
+          .execute();
+        await emit({
+          trx,
+          runId: step.run_id,
+          type: "step_failed",
+          stepName: step.name,
+          attempt: step.attempt,
+          workerId,
+          detail: { error, failureReason: "lost_worker" },
+        });
+        // The run's code has to be told, and this process may not have it.
+        await markForAdvance({ trx, runId: step.run_id });
+        return true;
+      }
+
       await trx
         .updateTable("step_runs")
         .set({

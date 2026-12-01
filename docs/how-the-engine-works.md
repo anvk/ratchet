@@ -48,7 +48,7 @@ defineWorkflow({
 - `ctx.input`: what the run was started with, such as `{ forceOutcome: "clear" }`;
 - `ctx.step(name, fn, options)`: asks for a step, and waits for its result.
 
-Whatever a step's function returns becomes the step's **output**, and `ctx.step` hands it back, which is how `validate-account` knows the amount from `receive-payment`. If the step's function throws, the step **fails**, and `ctx.step` throws too. Whatever `run` returns is the **run's output**.
+Whatever a step's function returns becomes the step's **output**, and `ctx.step` hands it back, which is how `validate-account` knows the amount from `receive-payment`. If the step's function throws, the step is **tried again** (section 11), and if it fails for good, `ctx.step` throws too. Whatever `run` returns is the **run's output**.
 
 Because it is code, it can do what code does: an `if` on a step's result, a loop that asks for one step per item, a `try`/`catch` around a step that might fail.
 
@@ -67,7 +67,7 @@ This is called **replay**, and it lives in `workflowEngine.replay.ts`. During a 
 | What is saved for this step | What `ctx.step` does                                                  |
 | --------------------------- | --------------------------------------------------------------------- |
 | It succeeded                | Hands back the saved output at once. The step's function isn't called |
-| It failed                   | Throws a `StepFailedError` with the saved message                     |
+| It failed for good          | Throws a `StepFailedError` with the saved message                     |
 | Nothing, or not finished    | Returns a promise that never settles: the function stops here         |
 
 Take a payment whose first two steps are saved:
@@ -87,7 +87,7 @@ The engine gives the function one turn of the event loop, then looks at what hap
 
 Replay never runs a step. It only finds out what the function wants next. The stuck function is simply thrown away, and a fresh one is started next time.
 
-**The rule this puts on your code.** The function must take the same path every time it is given the same saved results. So it may only `await` what `ctx` gives it, and anything that can differ between two runs (the clock, a random number, a request) belongs inside a step, where the result is saved. The engine checks what it can: if the function doesn't ask again for a step the run already has, or is waiting on something that isn't a step, the run fails and says so.
+**The rule this puts on your code.** The function must take the same path every time it is given the same saved results. So it may only `await` what `ctx` gives it, and anything that can differ between two runs (the clock, a random number, a request) belongs inside a step, where the result is saved. The engine checks what it can: if the function doesn't ask again for a step the run already has, or is waiting on something that isn't a step, the run fails with the reason `nondeterministic`.
 
 ---
 
@@ -157,6 +157,7 @@ The claim query (`claimStep` in `postgres.store.ts`) looks roughly like this:
 ```sql
 SELECT id FROM step_runs
 WHERE status = 'ready'
+  AND ready_at <= now()
 ORDER BY ready_at
 LIMIT 1
 FOR UPDATE SKIP LOCKED;
@@ -219,7 +220,7 @@ Why refused? Saving a result uses the same ownership check as a heartbeat: the s
 
 That's why `score-risk` sets `leaseMs: 10_000`: a normal risk check blocks for 3 to 4.5 seconds, so 10 seconds leaves room for that while still recovering a stuck one quickly.
 
-**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 12).
+**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 13).
 
 The orchestrator never runs your code. It only moves steps back to `ready`.
 
@@ -243,11 +244,10 @@ So the worker **replays the function until it asks for that step** (`locate` in 
 **❌ It threw an error:** `failStep`, in one transaction, with the same ownership check:
 
 1. locks the run;
-2. saves the error message and marks the step **`failed`**;
-3. **advances the run**: replays the function, where `ctx.step` now throws a `StepFailedError`;
-4. if the function doesn't catch it, the function has thrown, so the run is marked **`failed`** with that message.
-
-A thrown error is a decision ("this is a sanctions match"), not a lost worker, so the step doesn't run again. Only an expired lease runs a step again.
+2. if the error can be retried and the step has attempts left, schedules a retry (section 11), and stops there: the run isn't touched;
+3. otherwise saves the error message and marks the step **`failed`**, with a `failure_reason`;
+4. **advances the run**: replays the function, where `ctx.step` now throws a `StepFailedError`;
+5. if the function doesn't catch it, the function has thrown, so the run is marked **`failed`** with that message and reason.
 
 Here's the payment run with the "Sanctions match" preset:
 
@@ -261,7 +261,7 @@ screen-sanctions  ❌ failed: "Sanctions list match"
 
 `post-ledger` isn't in the list at all. The function never got that far, so the step was never asked for.
 
-**A function can catch a failure.** If `run` wraps a step in `try`/`catch`, point 4 doesn't happen: the function carries on and asks for whatever it wants next, such as a step that undoes earlier work. The run only fails if the function itself throws.
+**A function can catch a failure.** If `run` wraps a step in `try`/`catch`, point 5 doesn't happen: the function carries on and asks for whatever it wants next, such as a step that undoes earlier work. The run only fails if the function itself throws.
 
 **A run lasts exactly as long as its function.** When the function returns or throws, the run is over. Any step it asked for that hasn't finished becomes **`skipped`**. One that was still running finds out at its next heartbeat, and its result is refused.
 
@@ -271,7 +271,52 @@ screen-sanctions  ❌ failed: "Sanctions list match"
 
 ---
 
-## 11. Claim order: which step a worker picks next
+## 11. Retries: trying again after an error
+
+Most failures in real systems are temporary: a timeout, a dropped connection, a service restarting. Giving up on the whole payment because a vendor was slow for a second would be silly. So when a step throws, the engine **runs that step again**, and only that step.
+
+**Only the failed step runs again, never the whole workflow.** Every finished step is a checkpoint: its output is saved, and the function gets it back on every replay. Retrying the failed step is resuming from the last checkpoint. The function isn't even replayed for a retry: as far as it knows, the step just hasn't finished yet.
+
+**A retry waits first.** Hammering a struggling service makes it worse, so each retry waits longer than the last (**exponential backoff**): `backoffMs`, then double, then double again, up to `maxBackoffMs` (30 seconds). Each wait is also nudged by up to 20% either way (**jitter**), so a hundred steps that failed at the same moment don't all retry at the same moment too.
+
+```
+0.0s   attempt 1 claimed     the vendor times out
+       → step_retry_scheduled, ready_at = now + ~0.5s
+0.5s   attempt 2 claimed     the vendor times out again
+       → step_retry_scheduled, ready_at = now + ~1s
+1.5s   attempt 3 claimed     the vendor answers → step_succeeded
+```
+
+While it waits, the step is `ready` with `ready_at` in the future, so no worker can claim it yet (section 7). The dashboard shows it as **Retrying**. Try the **Flaky sanctions vendor** preset to watch it happen.
+
+**Not every error should be retried.** "Insufficient funds" or "Sanctions list match" won't change if you ask again. A step throws a **`NonRetryableError`** for those, and it fails at once. The payment workflow turns every decline from the payment service into one.
+
+**Every step has a limit.** After `maxAttempts` (3 unless the step sets its own), the step fails for good (section 10). Errors and lost leases both use up attempts. Try the **Sanctions vendor down** preset: the vendor times out on all 4 attempts.
+
+A step sets its own where the workflow asks for it:
+
+```ts
+await ctx.step("screen-sanctions", () => screenSanctions(...), { maxAttempts: 4, backoffMs: 500 });
+```
+
+**When the orchestrator fails a step.** A step that loses its worker on its last attempt is failed by the orchestrator's sweep, not by a worker. The orchestrator doesn't have your code, so it can't replay the function. It **marks** the run instead, the same mark a new run gets (section 5), and the next free worker advances it.
+
+**A failure says why.** Every failure is final, so the status is just `failed`. The `failure_reason` column on the step and the run says why, and that tells you what to do about it:
+
+| `failure_reason`     | What happened                                                    | What to do                                                                       |
+| -------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `non_retryable`      | A step, or the function, threw a `NonRetryableError`             | Nothing to fix: it was a decision                                                |
+| `attempts_exhausted` | A step kept throwing until it ran out of attempts                | Fix the cause (a vendor outage, a bug), then start a new run                     |
+| `lost_worker`        | A step kept losing its worker until it ran out of attempts       | Find what kills or stalls the worker                                             |
+| `unknown_step`       | The worker's code never asked for the step it had claimed        | The code changed without a new `version`                                         |
+| `workflow_error`     | The function itself threw, or gave a step a bad name or settings | Fix the workflow's code                                                          |
+| `nondeterministic`   | The function took a different path than its saved steps show     | The code changed without a new `version`, or decides on something outside a step |
+
+The dashboard shows the reason next to the Failed badge.
+
+---
+
+## 12. Claim order: which step a worker picks next
 
 When several steps are ready, which one does a worker take? That's the `claimOrder` setting (`demo/workflows/engine.ts`):
 
@@ -283,16 +328,33 @@ Every step is still saved separately in all three modes. `sticky` is only a pref
 
 ---
 
-## 12. Idempotency keys: protecting against duplicates
+## 13. Idempotency keys: protecting against duplicates
+
+Leases and retries both mean a step can run **more than once**: in the freeze example, worker-3 really did compute the risk score, and its work was thrown away. If a step does something with side effects and then fails, or its worker crashes before saving, the next attempt does it again. So steps run **at least once**, and any step with side effects must be safe to repeat.
 
 "Idempotent" means "doing it twice has the same effect as doing it once". There are two kinds of keys:
 
 - **Run key (chosen by the caller):** start a run with `idempotencyKey: "order-123"` twice, and the second call starts nothing and returns the first run's id. This protects against a double click or a repeated HTTP request.
-- **Step key (provided by the engine):** a step's function is given `idempotencyKey`, which is always `runId:stepName`, the same on every attempt. A step passes it to outside services, such as a payment provider, so if the step runs again after a lost lease, the provider can say "I've already seen this one" instead of charging twice.
+- **Step key (provided by the engine):** a step's function is given `idempotencyKey`, which is always `runId:stepName`, the same on every attempt. A step passes it to outside services, such as a payment provider, so if the step ever runs again, the provider can say "I've already seen this one" instead of charging twice.
+
+In the freeze example, running `score-risk` twice was harmless because it only calculates. `post-ledger` is different: it writes money movements.
+
+**The double charge.** Try the **Ledger write times out** preset. `post-ledger`'s first attempt writes the debit and credit, then its reply "times out", so the step throws. From the worker's side, it can't tell the write worked. The engine does the right thing and retries, and without care attempt 2 would write the ledger **again**:
+
+```
+debit  957.76     ← attempt 1
+credit 957.76
+debit  957.76     ← attempt 2: the customer is charged twice
+credit 957.76
+```
+
+The run would even show **Passed**. Nothing would look wrong.
+
+**The fix belongs in the step, not the engine.** The engine can't know whether a write landed when the reply was lost; only the ledger can recognise a repeat. So the ledger has a unique key on `(payment_id, direction)`, and posting uses `ON CONFLICT DO NOTHING`. The second post finds the entries already there and changes nothing: one debit, one credit, however many attempts it takes. That's what "idempotent" means in practice, and it's the general rule: **the engine retries; each step makes its own side effects safe to repeat.**
 
 ---
 
-## 13. Shutting down gracefully
+## 14. Shutting down gracefully
 
 When you press Ctrl+C on a worker (`closeOnSignals`):
 
@@ -302,7 +364,7 @@ When you press Ctrl+C on a worker (`closeOnSignals`):
 
 ---
 
-## 14. The store interface: why Postgres is swappable
+## 15. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -322,7 +384,7 @@ The store has rows but not your code, so the methods that advance a run are hand
 
 ---
 
-## 15. The whole picture
+## 16. The whole picture
 
 ```
  Dashboard ──HTTP──▶ API ──startRun──▶ ┌──────────── Postgres ────────────┐
@@ -343,8 +405,8 @@ The store has rows but not your code, so the methods that advance a run are hand
 
 ## What it doesn't handle
 
-- **No retries for errors:** a step that throws once has failed, and the run too unless the function catches it. Only a lost lease runs a step again.
-- **No limit on attempts:** a step that crashes its worker every time is handed to the next worker again and again.
+- **A failed run stays failed.** After fixing what broke it, you start a new run; a failed one can't be carried on from where it stopped.
+- **A step can run for as long as it likes.** Nothing cuts off an attempt that never returns, as long as its worker keeps sending heartbeats.
 - **The diagram is a row.** The dashboard draws a run's steps in the order it asked for them, so steps asked for together look as if they ran one after another.
 
 These and the rest are listed in `workflowEngine/guarantees.md`.

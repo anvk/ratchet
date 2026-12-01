@@ -6,7 +6,29 @@ export function assertUnique(names: string[], what: string) {
   if (duplicate) throw new Error(`Duplicate ${what}: ${duplicate}`);
 }
 
+/**
+ * How long to wait before running a step again after its `attempt`-th attempt
+ * failed: backoffMs, doubling each time, capped at maxBackoffMs, then spread by
+ * up to 20% either way so steps that failed together don't all retry together.
+ */
+export function retryDelayMs({
+  attempt,
+  backoffMs,
+  maxBackoffMs,
+  random = Math.random,
+}: {
+  attempt: number;
+  backoffMs: number;
+  maxBackoffMs: number;
+  /** A number in [0, 1). Tests pass a fixed one. */
+  random?: () => number;
+}) {
+  const base = Math.min(backoffMs * 2 ** (attempt - 1), maxBackoffMs);
+  return Math.round(base * (0.8 + random() * 0.4));
+}
+
 /** The parts of an engine's settings that apply to steps which don't set their own. */
 export function stepDefaults(settings: StepDefaults): StepDefaults {
-  return { leaseMs: settings.leaseMs };
+  const { leaseMs, maxAttempts, backoffMs, maxBackoffMs } = settings;
+  return { leaseMs, maxAttempts, backoffMs, maxBackoffMs };
 }

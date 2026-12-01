@@ -2,6 +2,7 @@ export {
   DEFAULT_ENGINE_SETTINGS,
   FINISHED_RUN_STATUSES,
   WORKFLOW_RUN_STATUSES,
+  type FailureReason,
   type StepRunStatus,
   type WorkflowRunStatus,
 } from "./workflowEngine.constants.ts";
@@ -11,6 +12,7 @@ export type {
   Claim,
   ClaimOrder,
   Decision,
+  FinalFailure,
   Registry,
   ReplayRequest,
   SavedStep,
@@ -27,4 +29,8 @@ export type {
 } from "./workflowEngine.types.ts";
 export { advance, locate } from "./workflowEngine.replay.ts";
 export { closeOnSignals, createWorkflowEngine, defineWorkflow } from "./workflowEngine.ts";
-export { StepFailedError, UnknownWorkflowError } from "./workflowEngine.errors.ts";
+export {
+  NonRetryableError,
+  StepFailedError,
+  UnknownWorkflowError,
+} from "./workflowEngine.errors.ts";

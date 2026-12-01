@@ -1,7 +1,8 @@
-import type { StepRunContext } from "@ratchet/engine";
+import { NonRetryableError, type StepRunContext } from "@ratchet/engine";
 import { describeWorkflow } from "../describeWorkflow.ts";
 import {
   createSimulation,
+  PaymentDeclined,
   postLedger,
   receivePayment,
   scoreRisk,
@@ -21,6 +22,23 @@ export interface PaymentInput {
    * heartbeats, so its lease expires and another worker redoes it.
    */
   overloadRisk?: boolean;
+  /** How many attempts of the sanctions check time out before one gets through. */
+  vendorTimeouts?: number;
+  /** Makes the first ledger write succeed but report a timeout, so it gets retried. */
+  ledgerTimeout?: boolean;
+}
+
+/**
+ * Runs a payment operation, turning a decline into a NonRetryableError: the
+ * engine retries timeouts, but asking again won't change a decision.
+ */
+async function finalIfDeclined<T>(operation: Promise<T>): Promise<T> {
+  try {
+    return await operation;
+  } catch (err) {
+    if (err instanceof PaymentDeclined) throw new NonRetryableError(err.message);
+    throw err;
+  }
 }
 
 /** Builds the simulation for one attempt of one step. */
@@ -53,7 +71,8 @@ export default describeWorkflow<PaymentInput>({
     },
     "screen-sanctions": {
       title: "Screen sanctions",
-      description: "Checks both parties against a fake government sanctions list.",
+      description:
+        "Checks both parties against a fake government sanctions list. The vendor sometimes times out, so it's retried.",
     },
     "post-ledger": {
       title: "Post to ledger",
@@ -71,33 +90,50 @@ export default describeWorkflow<PaymentInput>({
       }),
     );
 
-    // Each check throws to decline the payment, which fails the run right
-    // there: the steps after it are never asked for.
+    // A check that declines the payment fails for good, which fails the run
+    // right there: the steps after it are never asked for.
     await ctx.step("validate-account", (step) =>
-      validateAccount({
-        amountCents: payment.amountCents,
-        simulation: simulationFor({ step, input }),
-      }),
+      finalIfDeclined(
+        validateAccount({
+          amountCents: payment.amountCents,
+          simulation: simulationFor({ step, input }),
+        }),
+      ),
     );
     const risk = await ctx.step(
       "score-risk",
       (step) =>
-        scoreRisk({
-          simulation: simulationFor({ step, input }),
-          // Only the first attempt, so the next one, on another worker, succeeds.
-          overloaded: input.overloadRisk === true && step.attempt === 1,
-        }),
+        finalIfDeclined(
+          scoreRisk({
+            simulation: simulationFor({ step, input }),
+            // Only the first attempt, so the next one, on another worker, succeeds.
+            overloaded: input.overloadRisk === true && step.attempt === 1,
+          }),
+        ),
       // A risk check blocks its worker for 3 to 4.5 seconds, so no heartbeat
       // can run until it ends. 10 seconds is twice the slowest normal check,
       // and recovers a stuck one sooner than the engine's 30-second default.
       { leaseMs: 10_000 },
     );
-    await ctx.step("screen-sanctions", (step) =>
-      screenSanctions({ simulation: simulationFor({ step, input }) }),
+    await ctx.step(
+      "screen-sanctions",
+      (step) =>
+        finalIfDeclined(
+          screenSanctions({
+            simulation: simulationFor({ step, input }),
+            timesOut: step.attempt <= (input.vendorTimeouts ?? 0),
+          }),
+        ),
+      // A flaky vendor gets more tries, starting half a second apart.
+      { maxAttempts: 4, backoffMs: 500 },
     );
 
     await ctx.step("post-ledger", (step) =>
-      postLedger({ ...payment, simulation: simulationFor({ step, input }) }),
+      postLedger({
+        ...payment,
+        simulation: simulationFor({ step, input }),
+        responseTimesOut: input.ledgerTimeout === true && step.attempt === 1,
+      }),
     );
     return { paymentId: payment.paymentId, amountCents: payment.amountCents, risk: risk.score };
   },
