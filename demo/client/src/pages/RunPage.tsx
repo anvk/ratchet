@@ -1,0 +1,137 @@
+import { useState } from "react";
+import { Link, useParams } from "react-router-dom";
+import { useRun } from "../hooks/queries/useRun";
+import { useRunEvents } from "../hooks/queries/useRunEvents";
+import { isRunFinished } from "../utils/runs";
+import type { Step } from "@ratchet/api/types";
+import { FlowDiagram } from "../components/FlowDiagram";
+import { Elapsed } from "../components/Elapsed";
+import { EventPill } from "../components/EventPill";
+import { StatusBadge } from "../components/StatusBadge";
+import { StepStatusBadge } from "../components/StepStatusBadge";
+import { ErrorMessage } from "../components/ErrorMessage";
+import { Panel } from "../components/Panel";
+import { URLS } from "../urls";
+
+function StepDetail({ step }: { step: Step }) {
+  return (
+    <Panel>
+      <h2 className="mb-3 font-semibold">{step.title}</h2>
+      {step.description && <p className="-mt-1.5 mb-3 text-muted">{step.description}</p>}
+      <dl className="grid grid-cols-[80px_minmax(0,1fr)] gap-x-3 gap-y-1.5 [&_dt]:text-muted">
+        <dt>Status</dt>
+        <dd>
+          <StepStatusBadge status={step.status} />
+        </dd>
+        <dt>Worker</dt>
+        <dd className="font-mono text-[13px]">{step.worker_id ?? "–"}</dd>
+        <dt>Duration</dt>
+        <dd className="font-mono text-[13px]">
+          <Elapsed start={step.started_at} end={step.finished_at} />
+        </dd>
+        {step.error && (
+          <>
+            <dt>Error</dt>
+            <dd className="text-red">{step.error}</dd>
+          </>
+        )}
+      </dl>
+      {step.output != null && (
+        <pre className="mt-3 overflow-x-auto rounded-md bg-grey-soft p-2.5 font-mono text-xs/normal">
+          {JSON.stringify(step.output, null, 2)}
+        </pre>
+      )}
+    </Panel>
+  );
+}
+
+export function RunPage() {
+  const { id = "" } = useParams();
+  const [pickedStepName, setPickedStepName] = useState<string | null>(null);
+
+  const { data, error } = useRun({ id });
+  const finished = data ? isRunFinished(data.run.status) : false;
+  const { data: events } = useRunEvents({ id, finished, enabled: !!data });
+
+  if (error) {
+    return (
+      <>
+        <Link to={URLS.runs.list()}>← Runs</Link>
+        <ErrorMessage>Could not load this run: {error.message}</ErrorMessage>
+      </>
+    );
+  }
+  if (!data) return <p className="p-8 text-center text-muted">Loading…</p>;
+
+  const { run, steps } = data;
+  const runningStep = steps.find((s) => s.status === "running");
+  const failedStep = steps.find((s) => s.status === "failed");
+  // Undefined until the workflow has asked for its first step.
+  const selectedStep =
+    steps.find((s) => s.name === pickedStepName) ?? runningStep ?? failedStep ?? steps.at(-1);
+
+  return (
+    <>
+      <Link to={URLS.runs.list()} className="mb-2.5 inline-block">
+        ← Runs
+      </Link>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[22px] font-semibold">
+          {run.workflow_title}{" "}
+          <span className="font-mono text-[13px] text-muted">{run.id.slice(0, 8)}</span>
+        </h1>
+        <div className="flex items-center gap-2.5">
+          <StatusBadge status={run.status} />
+          <span className="font-mono text-[13px]">
+            <Elapsed start={run.started_at} end={run.finished_at} />
+          </span>
+        </div>
+      </div>
+      {run.workflow_description && (
+        <p className="mt-0.5 mb-4 text-muted">{run.workflow_description}</p>
+      )}
+      {run.error && <ErrorMessage>{run.error}</ErrorMessage>}
+
+      <FlowDiagram
+        steps={steps}
+        selectedStepName={selectedStep?.name ?? null}
+        onSelect={setPickedStepName}
+      />
+
+      {run.status === "succeeded" && (
+        <Panel className="mt-4">
+          <h2 className="mb-3 font-semibold">Output</h2>
+          <pre className="overflow-x-auto rounded-md bg-grey-soft p-2.5 font-mono text-xs/normal">
+            {JSON.stringify(run.output, null, 2)}
+          </pre>
+        </Panel>
+      )}
+
+      <div className="mt-4 grid grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-4 max-[720px]:grid-cols-1">
+        {selectedStep ? (
+          <StepDetail step={selectedStep} />
+        ) : (
+          <Panel>
+            <p className="text-muted">No steps yet: the workflow hasn't asked for one.</p>
+          </Panel>
+        )}
+        <Panel>
+          <h2 className="mb-3 font-semibold">Events</h2>
+          <ol>
+            {events?.map((event) => (
+              <li key={event.id} className="flex flex-wrap items-center gap-x-3 gap-y-0.5 py-0.75">
+                <time className="font-mono text-[13px] text-muted">
+                  {new Date(event.at).toLocaleTimeString()}
+                </time>
+                <EventPill type={event.type} />
+                <span className="text-muted">
+                  {[event.step_name, event.worker_id].filter(Boolean).join(" · ")}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </Panel>
+      </div>
+    </>
+  );
+}

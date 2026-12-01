@@ -1,0 +1,274 @@
+/** What a step's function receives when it runs. */
+export interface StepRunContext {
+  runId: string;
+  stepName: string;
+  /** Always the same for this step of this run. Pass it to anything with side effects. */
+  idempotencyKey: string;
+}
+
+/** The code of one step. */
+export type StepFunction<Output = unknown> = (step: StepRunContext) => Promise<Output> | Output;
+
+/** What a workflow function receives. */
+export interface WorkflowContext<Input = unknown> {
+  runId: string;
+  /** The input the run was started with. */
+  input: Input;
+  /**
+   * Asks for a step. If the run has already saved this step's output, that
+   * output comes back and `fn` is not called. If the step failed, a
+   * StepFailedError is thrown here, which the function may catch. Otherwise
+   * the promise doesn't settle in this replay: the function waits here until
+   * it is run again with the step's result.
+   *
+   * A name may be used once in a run. Steps asked for without waiting in
+   * between, as in `Promise.all`, are all asked for together.
+   */
+  step<Output>(name: string, fn: StepFunction<Output>): Promise<Output>;
+}
+
+/**
+ * A workflow as code. It must take the same path every time it is run with the
+ * same saved results, so it may only wait on `ctx`, and anything that can
+ * differ between two runs (the clock, random numbers, anything outside the
+ * process) belongs inside a step.
+ */
+export type WorkflowFunction<Input = unknown, Output = unknown> = (
+  ctx: WorkflowContext<Input>,
+) => Promise<Output> | Output;
+
+/**
+ * What a run has saved about one step: its output, the error it failed with,
+ * or `open` for a step the function asked for that hasn't finished.
+ */
+export type SavedStep =
+  | { status: "succeeded"; output: unknown }
+  | { status: "failed"; error: string }
+  | { status: "open" };
+
+/**
+ * What a workflow function did when run against what is saved.
+ *
+ * - `completed`: it returned.
+ * - `failed`: it threw, or it broke one of the rules that replaying depends on.
+ *   `step` is set when what it threw was a step's failure.
+ * - `parked`: it is waiting for steps that haven't finished. `requested` are
+ *   the ones nothing is saved about yet, in the order it asked; `waitingOn` are
+ *   all the unfinished steps it asked for, those included.
+ */
+export type Decision =
+  | { kind: "completed"; output: unknown }
+  | { kind: "failed"; error: string; step?: string }
+  | { kind: "parked"; requested: string[]; waitingOn: string[] };
+
+/** What a replay needs: the function, and the run it is being replayed for. */
+export interface ReplayRequest<Input = unknown> {
+  run: WorkflowFunction<Input>;
+  runId: string;
+  input: Input;
+  /** Everything the run has saved, by step name. */
+  steps: Record<string, SavedStep>;
+}
+
+/** A workflow as its author writes it, passed to defineWorkflow. */
+export interface WorkflowDefinition<Input = any> {
+  /** Stable identifier, unique within the registry. */
+  name: string;
+  /**
+   * Any text you choose, such as "1". A run belongs to the version it started
+   * on, and only workers with that version work on it, so workers with old
+   * code and workers with new never share a run. The engine can't see inside
+   * `run`, so this is the only thing that makes a new version: change it when
+   * you edit the workflow in a way that runs already in progress couldn't
+   * carry on with, such as a step renamed, removed or asked for in a different
+   * order. Leave it alone for a fix those runs can pick up.
+   */
+  version: string;
+  /**
+   * The workflow's code. It asks for steps with `ctx.step`, and whatever it
+   * returns is the run's output. It is run again from the top whenever one of
+   * its steps finishes, getting back the results already saved, so it must
+   * take the same path each time: see WorkflowFunction.
+   */
+  run: WorkflowFunction<Input>;
+}
+
+/**
+ * Runs a run's workflow code against what the run has saved, and says what it
+ * did. The engine gives one to the store methods that need it, since the store
+ * has rows but not your code. It must be given a run of a workflow, and a
+ * version, that this process has.
+ */
+export type AdvanceRun = (run: {
+  /** The workflow's name. */
+  workflow: string;
+  runId: string;
+  input: unknown;
+  /** Everything the run has saved, by step name. */
+  steps: Record<string, SavedStep>;
+}) => Promise<Decision>;
+
+/** Every workflow an engine knows about, by name. */
+export type Registry = Map<string, WorkflowDefinition>;
+
+/**
+ * How workers choose their next step.
+ *
+ * - `sticky`: after finishing a step, a worker takes the next step of the same
+ *   run, so a run goes start to finish on one worker. When several steps become
+ *   ready at once, it takes the first and leaves the rest to other workers.
+ *   Otherwise like `fair`.
+ * - `fair`: the step that has been ready the longest, so runs take turns and
+ *   move forward together.
+ * - `oldest-run-first`: a step from the oldest run, on whichever worker is free.
+ */
+export type ClaimOrder = "sticky" | "fair" | "oldest-run-first";
+
+/**
+ * A step a worker has taken, plus everything needed to run it. Returned by
+ * claimStep or completeStep, then passed back to completeStep or failStep.
+ */
+export interface Claim {
+  stepRunId: string;
+  /** Used to find the step's code, by running the workflow up to where it asks for this step. */
+  stepName: string;
+  workerId: string;
+  runId: string;
+  /** The workflow's name, not its id. */
+  workflow: string;
+  /** The input the run was started with. */
+  input: unknown;
+  /** Everything the run had saved when the step was claimed, by step name, this step included. */
+  saved: Record<string, SavedStep>;
+}
+
+/** Optional details on a row in the events table. */
+export interface EventFields {
+  /** Step name. Left out for run-level events like run_started. */
+  stepName?: string;
+  workerId?: string;
+  /** Extra JSON, such as a failed step's error message. */
+  detail?: unknown;
+}
+
+/**
+ * Where workflow state lives. The engine only talks to this interface, so a
+ * file or another database can replace Postgres by implementing it.
+ *
+ * Every method must be atomic: a state change and its events are saved
+ * together or not at all.
+ *
+ * What a run does next is decided by its workflow's code, never by the store.
+ * **Advancing** a run means: with the run locked, hand everything it has saved
+ * to an AdvanceRun and act on the decision. `parked`: make each step it asked
+ * for claimable. `completed`: the run succeeds, with that output. `failed`: the
+ * run fails, with that error. A run lasts exactly as long as its code, so when
+ * it finishes either way, every step it asked for that hasn't finished is
+ * skipped, and the result of one that was still running is refused when it
+ * comes. Since a run is only ever advanced under its lock, two steps finishing
+ * at once are seen one after the other, and a step waiting for both is asked
+ * for once.
+ */
+export interface WorkflowStore {
+  /** Saves each workflow's name and version, so runs of it can be started. Safe to repeat. */
+  syncWorkflows(workflows: WorkflowDefinition[]): Promise<void>;
+  /**
+   * Creates a run and returns its id. The run has no steps yet: it is marked
+   * for a worker to advance, which is when its code first runs.
+   * If the caller's idempotencyKey was already used, creates nothing and returns
+   * the existing run's id.
+   */
+  startRun(request: {
+    definition: WorkflowDefinition;
+    input?: unknown;
+    idempotencyKey?: string;
+  }): Promise<string>;
+  /**
+   * Advances a run that is marked for it and belongs to one of these
+   * workflows, and returns whether there was one. Only a run of a version in
+   * `workflows` is taken, and two workers never advance the same run at once.
+   * If `advance` throws, nothing changes and the run stays marked.
+   */
+  advanceRun(request: { workflows: WorkflowDefinition[]; advance: AdvanceRun }): Promise<boolean>;
+  /**
+   * Claims a ready step belonging to one of these workflows, choosing by order,
+   * or returns null if there is none. Only runs started on the same version of
+   * a workflow count, so a worker never runs a step with code the run didn't
+   * start on. Two workers must never receive the same step.
+   */
+  claimStep(request: {
+    workerId: string;
+    workflows: WorkflowDefinition[];
+    order: ClaimOrder;
+  }): Promise<Claim | null>;
+  /**
+   * Records success, then advances the run in the same transaction. With
+   * claimNext, the first step that advance makes claimable goes straight to
+   * the same worker, so no other worker can take it in between. `completed` is
+   * false if the step is no longer this worker's to finish, because its run
+   * finished without it, and then nothing else happens.
+   */
+  completeStep(request: {
+    claim: Claim;
+    output: unknown;
+    claimNext: boolean;
+    advance: AdvanceRun;
+  }): Promise<{ completed: boolean; next: Claim | null }>;
+  /**
+   * Records a failure, then advances the run in the same transaction: its code
+   * is handed the failure, and either catches it and carries on or fails the
+   * run. `recorded` is false if the step is no longer this worker's to finish.
+   */
+  failStep(request: {
+    claim: Claim;
+    error: string;
+    advance: AdvanceRun;
+  }): Promise<{ recorded: boolean }>;
+  /** Releases connections or file handles. */
+  close(): Promise<void>;
+}
+
+/** How an engine instance behaves. */
+export interface WorkflowEngineSettings {
+  /** How long a worker waits before looking again, when it found nothing to do. */
+  pollMs: number;
+  /** How long a worker waits after an unexpected error, such as a lost connection. */
+  errorBackoffMs: number;
+  /** How long close waits for running steps before force closing. */
+  closeTimeoutMs: number;
+  /** How workers choose their next step. See ClaimOrder. */
+  claimOrder: ClaimOrder;
+}
+
+/** A running configuration of the engine: its workflows, its storage and its settings. */
+export interface WorkflowEngine {
+  readonly registry: Registry;
+  readonly settings: WorkflowEngineSettings;
+  /** Saves this engine's workflows to its store. Call it before starting runs, in every process that starts runs. */
+  sync(): Promise<void>;
+  /**
+   * Starts a run of one of this engine's workflows, by name, and returns its
+   * id. Throws UnknownWorkflowError, creating nothing, for any other name. See
+   * WorkflowStore.startRun for idempotencyKey.
+   */
+  startRun(request: {
+    workflow: string;
+    input?: unknown;
+    idempotencyKey?: string;
+  }): Promise<string>;
+  /**
+   * Runs a worker until the engine is closed. It does two jobs, one at a time:
+   * running the code of runs that are marked for it, and claiming and running
+   * steps. With nothing to do, it looks again every pollMs.
+   */
+  runWorker(options?: { workerId?: string }): Promise<void>;
+  /**
+   * Stops workers from claiming more steps, waits for the steps they are running
+   * for up to closeTimeoutMs, then closes the store. Safe to call more than once.
+   *
+   * With force, closes without waiting. A step still running when the store
+   * closes can't be interrupted, so its result is lost and the step stays
+   * `running`.
+   */
+  close(options?: { force?: boolean }): Promise<void>;
+}

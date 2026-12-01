@@ -1,0 +1,145 @@
+import { DEFAULT_ENGINE_SETTINGS } from "./workflowEngine.constants.ts";
+import type {
+  AdvanceRun,
+  Registry,
+  WorkflowDefinition,
+  WorkflowEngine,
+  WorkflowEngineSettings,
+  WorkflowStore,
+} from "./workflowEngine.types.ts";
+import { UnknownWorkflowError } from "./workflowEngine.errors.ts";
+import { advance } from "./workflowEngine.replay.ts";
+import { assertUnique } from "./workflowEngine.utils.ts";
+import { runWorker } from "./workflowEngine.worker.ts";
+
+/** Checks that a workflow is well formed and returns it, typing ctx.input in its code. */
+export function defineWorkflow<Input = unknown>(
+  definition: WorkflowDefinition<Input>,
+): WorkflowDefinition<Input> {
+  // The types already require these; the checks are for callers that aren't type-checked.
+  if (typeof definition.name !== "string" || definition.name.trim() === "") {
+    throw new Error("A workflow needs a name");
+  }
+  if (typeof definition.version !== "string" || definition.version.trim() === "") {
+    throw new Error(`Workflow ${definition.name} needs a version`);
+  }
+  if (typeof definition.run !== "function") {
+    throw new Error(`Workflow ${definition.name} needs a run function`);
+  }
+  return definition;
+}
+
+/**
+ * Creates an engine from its workflows, storage and settings. Every setting
+ * has a default. Several engines can run side by side, each only claiming work
+ * from its own workflows.
+ */
+export function createWorkflowEngine({
+  workflows,
+  store,
+  settings: overrides,
+}: {
+  workflows: WorkflowDefinition[];
+  store: WorkflowStore;
+  settings?: Partial<WorkflowEngineSettings>;
+}): WorkflowEngine {
+  assertUnique(
+    workflows.map((w) => w.name),
+    "workflow",
+  );
+  const registry: Registry = new Map(workflows.map((w) => [w.name, w]));
+  const settings = { ...DEFAULT_ENGINE_SETTINGS, ...overrides };
+  const stop = new AbortController();
+  const loops = new Set<Promise<void>>();
+  let closed: Promise<void> | undefined;
+
+  /**
+   * Runs a run's workflow code against what it has saved. Workers hand this to
+   * the store, which calls it with the run locked. Only ever given runs of
+   * workflows in the registry, since those are the only ones a worker claims.
+   */
+  const advanceRun: AdvanceRun = ({ workflow, runId, input, steps }) => {
+    const definition = registry.get(workflow);
+    if (!definition) throw new UnknownWorkflowError(workflow);
+    return advance({ run: definition.run, runId, input, steps });
+  };
+
+  /** Tracks a running worker, so close can wait for it to stop. */
+  async function track(loop: Promise<void>) {
+    loops.add(loop);
+    try {
+      await loop;
+    } finally {
+      loops.delete(loop);
+    }
+  }
+
+  /** Waits for running workers, giving up after closeTimeoutMs. */
+  async function waitForLoops() {
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), settings.closeTimeoutMs);
+    });
+    const finished = Promise.allSettled(loops).then(() => false);
+
+    if (await Promise.race([finished, timedOut])) {
+      console.error(`Steps still running after ${settings.closeTimeoutMs}ms. Force closing.`);
+    }
+    clearTimeout(timer);
+  }
+
+  return {
+    registry,
+    settings,
+    sync: () => store.syncWorkflows(workflows),
+    startRun({ workflow, input, idempotencyKey }) {
+      const definition = registry.get(workflow);
+      if (!definition) return Promise.reject(new UnknownWorkflowError(workflow));
+      return store.startRun({ definition, input, idempotencyKey });
+    },
+    runWorker: ({ workerId } = {}) =>
+      track(
+        runWorker({
+          registry,
+          store,
+          settings,
+          advance: advanceRun,
+          stopSignal: stop.signal,
+          workerId,
+        }),
+      ),
+    async close({ force = false } = {}) {
+      stop.abort();
+      if (!force) await waitForLoops();
+      closed ??= store.close();
+      await closed;
+    },
+  };
+}
+
+/**
+ * Closes the engine and exits on SIGINT or SIGTERM: gracefully the first time,
+ * and with force the second. Process managers often deliver one Ctrl+C as several
+ * signals, so repeats within a second don't count.
+ */
+export function closeOnSignals(engine: WorkflowEngine) {
+  let firstSignalAt: number | undefined;
+
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      if (firstSignalAt === undefined) {
+        firstSignalAt = Date.now();
+        // Exits explicitly, because a step abandoned by the close timeout keeps the process alive.
+        engine
+          .close()
+          .catch((err) => console.error("graceful close failed:", err))
+          .finally(() => process.exit());
+      } else if (Date.now() - firstSignalAt >= 1000) {
+        engine
+          .close({ force: true })
+          .catch((err) => console.error("forced close failed:", err))
+          .finally(() => process.exit(1));
+      }
+    });
+  }
+}

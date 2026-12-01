@@ -1,0 +1,495 @@
+import { sql } from "kysely";
+import { db, type Tx } from "./db/index.ts";
+import type {
+  AdvanceRun,
+  Claim,
+  ClaimOrder,
+  EventFields,
+  SavedStep,
+  WorkflowDefinition,
+  WorkflowStore,
+} from "../../workflowEngine.types.ts";
+
+// Every state change calls this inside its own transaction, so the history
+// can never disagree with the current state.
+async function emit({
+  trx,
+  runId,
+  type,
+  stepName,
+  workerId,
+  detail,
+}: { trx: Tx; runId: string; type: string } & EventFields) {
+  await trx
+    .insertInto("events")
+    .values({
+      run_id: runId,
+      step_name: stepName ?? null,
+      type,
+      worker_id: workerId ?? null,
+      detail: detail === undefined ? null : JSON.stringify(detail),
+    })
+    .execute();
+}
+
+/**
+ * Matches the rows of `workflows` (as `w`) that are one of these workflows at
+ * the version this process has. A worker's claims are limited by it, so it never
+ * works on a run started on code it doesn't have.
+ */
+const versionIn = (workflows: WorkflowDefinition[]) =>
+  sql<boolean>`(w.name, w.version) IN (${sql.join(
+    workflows.map((workflow) => sql`(${workflow.name}, ${workflow.version})`),
+  )})`;
+
+/** Saves each workflow's name and version. Ones already saved are left alone. */
+async function syncWorkflows(workflows: WorkflowDefinition[]) {
+  if (workflows.length === 0) return;
+  await db
+    .insertInto("workflows")
+    .values(workflows.map(({ name, version }) => ({ name, version })))
+    .onConflict((oc) => oc.columns(["name", "version"]).doNothing())
+    .execute();
+}
+
+/**
+ * Creates a run, marked to be advanced, and returns its id. It has no steps
+ * yet: they appear as its code asks for them. The workflow must already be
+ * saved by syncWorkflows.
+ */
+async function startRun({
+  definition,
+  input = {},
+  idempotencyKey,
+}: {
+  definition: WorkflowDefinition;
+  input?: unknown;
+  idempotencyKey?: string;
+}): Promise<string> {
+  return db.transaction().execute(async (trx) => {
+    const workflow = await trx
+      .selectFrom("workflows")
+      .select("id")
+      .where("name", "=", definition.name)
+      .where("version", "=", definition.version)
+      .executeTakeFirstOrThrow();
+
+    const run = await trx
+      .insertInto("workflow_runs")
+      .values({
+        workflow_id: workflow.id,
+        workflow_version: definition.version,
+        input: JSON.stringify(input),
+        idempotency_key: idempotencyKey ?? null,
+        advance_at: sql<Date>`clock_timestamp()`,
+      })
+      // Handles two identical requests racing: the loser waits, then does nothing.
+      .onConflict((oc) => oc.column("idempotency_key").doNothing())
+      .returning("id")
+      .executeTakeFirst();
+
+    if (!run) {
+      // Only a repeated key can conflict, so idempotencyKey is always set here.
+      const existing = await trx
+        .selectFrom("workflow_runs")
+        .select("id")
+        .where("idempotency_key", "=", idempotencyKey!)
+        .executeTakeFirstOrThrow();
+      return existing.id;
+    }
+
+    await emit({ trx, runId: run.id, type: "run_queued" });
+    return run.id;
+  });
+}
+
+/**
+ * What a run has saved about its steps, by name, as its workflow's code is
+ * handed it. A step that is ready or running is `open`.
+ */
+async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
+  const rows = await trx
+    .selectFrom("step_runs")
+    .select(["name", "status", "output", "error", "position"])
+    .where("run_id", "=", runId)
+    .orderBy("position")
+    .execute();
+  const saved: Record<string, SavedStep> = {};
+  for (const row of rows) {
+    if (row.status === "succeeded") saved[row.name] = { status: "succeeded", output: row.output };
+    else if (row.status === "failed")
+      saved[row.name] = { status: "failed", error: row.error ?? "" };
+    else if (row.status === "ready" || row.status === "running")
+      saved[row.name] = { status: "open" };
+  }
+  return { rows, saved };
+}
+
+/**
+ * Gives a ready step to this worker: marks it running, and gathers what the
+ * worker needs to find the step's code and run it.
+ */
+async function takeStep({
+  trx,
+  stepRunId,
+  workerId,
+}: {
+  trx: Tx;
+  stepRunId: string;
+  workerId: string;
+}): Promise<Claim> {
+  const step = await trx
+    .updateTable("step_runs")
+    .set({ status: "running", worker_id: workerId, started_at: sql<Date>`now()` })
+    .where("id", "=", stepRunId)
+    .returning(["id", "run_id", "name"])
+    .executeTakeFirstOrThrow();
+
+  await emit({ trx, runId: step.run_id, type: "step_claimed", stepName: step.name, workerId });
+
+  const run = await trx
+    .selectFrom("workflow_runs as r")
+    .innerJoin("workflows as w", "w.id", "r.workflow_id")
+    .select(["w.name as workflow", "r.input"])
+    .where("r.id", "=", step.run_id)
+    .executeTakeFirstOrThrow();
+  const { saved } = await savedSteps({ trx, runId: step.run_id });
+
+  return {
+    stepRunId: step.id,
+    stepName: step.name,
+    workerId,
+    runId: step.run_id,
+    workflow: run.workflow,
+    input: run.input,
+    saved,
+  };
+}
+
+/**
+ * Atomically claims a ready step, or returns null if there is none. `sticky`
+ * picks like `fair` here; its difference is in completeStep.
+ *
+ * SKIP LOCKED gives each competing worker a different row, with no waiting.
+ * The row lock only lasts for this transaction, not while the step runs, so a
+ * worker dying mid-step leaves it `running`.
+ */
+async function claimStep({
+  workerId,
+  workflows,
+  order,
+}: {
+  workerId: string;
+  workflows: WorkflowDefinition[];
+  order: ClaimOrder;
+}): Promise<Claim | null> {
+  if (workflows.length === 0) return null;
+
+  return db.transaction().execute(async (trx) => {
+    let query = trx
+      .selectFrom("step_runs as sr")
+      .innerJoin("workflow_runs as r", "r.id", "sr.run_id")
+      .innerJoin("workflows as w", "w.id", "r.workflow_id")
+      .select("sr.id")
+      .where("sr.status", "=", "ready")
+      // A worker never runs a step of a run started on code it doesn't have.
+      .where(versionIn(workflows));
+    if (order === "oldest-run-first") query = query.orderBy("r.created_at").orderBy("r.id");
+    const next = await query
+      .orderBy("sr.ready_at")
+      .orderBy("sr.id")
+      .limit(1)
+      // Locks only the step, so workers on the same run don't block each other.
+      .forUpdate("sr")
+      .skipLocked()
+      .executeTakeFirst();
+    if (!next) return null;
+
+    return takeStep({ trx, stepRunId: next.id, workerId });
+  });
+}
+
+/**
+ * Finishes a step, but only if it is still running on this worker. It isn't if
+ * its run finished without it, which skipped it.
+ */
+async function finishOwnedStep({
+  trx,
+  claim,
+  status,
+  output,
+  error,
+}: {
+  trx: Tx;
+  claim: Claim;
+  status: "succeeded" | "failed";
+  output?: unknown;
+  error?: string;
+}): Promise<boolean> {
+  const result = await trx
+    .updateTable("step_runs")
+    .set({
+      status,
+      output: output === undefined ? null : JSON.stringify(output),
+      error: error ?? null,
+      finished_at: sql<Date>`now()`,
+    })
+    .where("id", "=", claim.stepRunId)
+    .where("status", "=", "running")
+    .where("worker_id", "=", claim.workerId)
+    .executeTakeFirst();
+  return result.numUpdatedRows === 1n;
+}
+
+/**
+ * Locks a run's row until the transaction ends. Recording a step's result
+ * takes this lock first, and so does every advance, so two steps of one run
+ * finishing at the same moment take turns, and the second one's advance sees
+ * the first as finished. The order everywhere is the run's lock, then its
+ * steps' locks.
+ *
+ * FOR NO KEY UPDATE, not FOR UPDATE. The one thing that takes a step's lock
+ * before its run's is a claim, which then writes an event, and an event row
+ * points at its run: Postgres takes a FOR KEY SHARE lock on the run for that.
+ * FOR UPDATE would make the claim wait for whoever holds the run, while a run
+ * that is finishing waits for the step the claim holds. FOR NO KEY UPDATE
+ * still makes every holder of this lock take turns, and lets rows that merely
+ * point at the run through.
+ */
+async function lockRun({ trx, runId }: { trx: Tx; runId: string }) {
+  await trx
+    .selectFrom("workflow_runs")
+    .select("id")
+    .where("id", "=", runId)
+    .forNoKeyUpdate()
+    .executeTakeFirstOrThrow();
+}
+
+/**
+ * Skips every step of a run that hasn't finished. One that was still running
+ * keeps running on its worker, but is no longer `running` here, so its result
+ * is refused when it comes. Call it with the run locked.
+ */
+async function skipUnfinishedSteps({ trx, runId }: { trx: Tx; runId: string }) {
+  const steps = await trx
+    .updateTable("step_runs")
+    .set({ status: "skipped", finished_at: sql<Date>`now()` })
+    .where("run_id", "=", runId)
+    .where("status", "in", ["ready", "running"])
+    .returning(["name", "position"])
+    .execute();
+  steps.sort((a, b) => a.position - b.position);
+  for (const step of steps) {
+    await emit({ trx, runId, type: "step_skipped", stepName: step.name });
+  }
+}
+
+/**
+ * Advances a run: hands everything it has saved to its workflow's code, and
+ * acts on what the code does. Returns the steps it made claimable, in the order
+ * the code asked for them. Call it with the run locked.
+ *
+ * - The code is waiting for steps: each one it asked for that the run doesn't
+ *   have becomes a ready step.
+ * - The code returned: the run succeeds, with what it returned as its output.
+ * - The code threw, or broke a rule replaying depends on: the run fails.
+ *
+ * A run lasts exactly as long as its code. When it finishes either way, every
+ * step that hasn't finished is skipped.
+ *
+ * A run that has already finished is left alone.
+ */
+async function applyAdvance({
+  trx,
+  runId,
+  advance,
+}: {
+  trx: Tx;
+  runId: string;
+  advance: AdvanceRun;
+}): Promise<{ id: string; name: string }[]> {
+  const run = await trx
+    .selectFrom("workflow_runs as r")
+    .innerJoin("workflows as w", "w.id", "r.workflow_id")
+    .select(["r.status", "r.input", "r.finished_at", "w.name as workflow"])
+    .where("r.id", "=", runId)
+    .executeTakeFirstOrThrow();
+  if (run.finished_at !== null) return [];
+
+  const { rows, saved } = await savedSteps({ trx, runId });
+  const decision = await advance({ workflow: run.workflow, runId, input: run.input, steps: saved });
+
+  await trx
+    .updateTable("workflow_runs")
+    .set({
+      advance_at: null,
+      // A run starts the first time its code runs.
+      ...(run.status === "queued" ? { status: "running", started_at: sql<Date>`now()` } : {}),
+    })
+    .where("id", "=", runId)
+    .execute();
+  if (run.status === "queued") await emit({ trx, runId, type: "run_started" });
+
+  if (decision.kind === "parked") {
+    let position = rows.reduce((highest, row) => Math.max(highest, row.position), -1);
+    const readied: { id: string; name: string }[] = [];
+    for (const name of decision.requested) {
+      const step = await trx
+        .insertInto("step_runs")
+        .values({ run_id: runId, name, position: ++position })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+      await emit({ trx, runId, type: "step_ready", stepName: name });
+      readied.push({ id: step.id, name });
+    }
+    return readied;
+  }
+
+  await skipUnfinishedSteps({ trx, runId });
+  if (decision.kind === "completed") {
+    await trx
+      .updateTable("workflow_runs")
+      .set({
+        status: "succeeded",
+        // undefined, what a function with no return gives, can't be saved as JSON.
+        output: JSON.stringify(decision.output ?? null),
+        finished_at: sql<Date>`now()`,
+      })
+      .where("id", "=", runId)
+      .execute();
+    await emit({ trx, runId, type: "run_succeeded" });
+  } else {
+    await trx
+      .updateTable("workflow_runs")
+      .set({ status: "failed", error: decision.error, finished_at: sql<Date>`now()` })
+      .where("id", "=", runId)
+      .execute();
+    await emit({
+      trx,
+      runId,
+      type: "run_failed",
+      detail: { step: decision.step, error: decision.error },
+    });
+  }
+  return [];
+}
+
+/**
+ * Advances one run that is marked for it and is of a version in `workflows`,
+ * and returns whether there was such a run. The run is locked as it is picked,
+ * and one that another worker holds is passed over, so two workers never run
+ * the same run's code at once.
+ */
+async function advanceRun({
+  workflows,
+  advance,
+}: {
+  workflows: WorkflowDefinition[];
+  advance: AdvanceRun;
+}): Promise<boolean> {
+  if (workflows.length === 0) return false;
+
+  return db.transaction().execute(async (trx) => {
+    const next = await trx
+      .selectFrom("workflow_runs as r")
+      .innerJoin("workflows as w", "w.id", "r.workflow_id")
+      .select("r.id")
+      .where("r.advance_at", "is not", null)
+      .where(versionIn(workflows))
+      .orderBy("r.advance_at")
+      .orderBy("r.id")
+      .limit(1)
+      .forNoKeyUpdate("r")
+      .skipLocked()
+      .executeTakeFirst();
+    if (!next) return false;
+
+    await applyAdvance({ trx, runId: next.id, advance });
+    return true;
+  });
+}
+
+/**
+ * Records a step's success, then advances its run in the same transaction, so
+ * what comes next is decided from a state that includes this result. With
+ * claimNext, the first step the advance makes claimable goes straight to the
+ * same worker.
+ */
+async function completeStep({
+  claim,
+  output,
+  claimNext,
+  advance,
+}: {
+  claim: Claim;
+  output: unknown;
+  claimNext: boolean;
+  advance: AdvanceRun;
+}): Promise<{ completed: boolean; next: Claim | null }> {
+  return db.transaction().execute(async (trx) => {
+    await lockRun({ trx, runId: claim.runId });
+    if (!(await finishOwnedStep({ trx, claim, status: "succeeded", output }))) {
+      return { completed: false, next: null };
+    }
+    await emit({
+      trx,
+      runId: claim.runId,
+      type: "step_succeeded",
+      stepName: claim.stepName,
+      workerId: claim.workerId,
+    });
+
+    // Under the run's lock: if another step of this run finishes at the same
+    // moment, one of the two advances second and sees both results.
+    const readied = await applyAdvance({ trx, runId: claim.runId, advance });
+    if (!claimNext || readied.length === 0) return { completed: true, next: null };
+    // Still inside this transaction, so no other worker ever sees it ready.
+    return {
+      completed: true,
+      next: await takeStep({ trx, stepRunId: readied[0].id, workerId: claim.workerId }),
+    };
+  });
+}
+
+/**
+ * Records a step's failure, then advances its run in the same transaction: its
+ * code is handed the failure, and either catches it or fails the run.
+ */
+async function failStep({
+  claim,
+  error,
+  advance,
+}: {
+  claim: Claim;
+  error: string;
+  advance: AdvanceRun;
+}): Promise<{ recorded: boolean }> {
+  return db.transaction().execute(async (trx) => {
+    await lockRun({ trx, runId: claim.runId });
+    if (!(await finishOwnedStep({ trx, claim, status: "failed", error }))) {
+      return { recorded: false };
+    }
+    await emit({
+      trx,
+      runId: claim.runId,
+      type: "step_failed",
+      stepName: claim.stepName,
+      workerId: claim.workerId,
+      detail: { error },
+    });
+    await applyAdvance({ trx, runId: claim.runId, advance });
+    return { recorded: true };
+  });
+}
+
+export function createPostgresStore(): WorkflowStore {
+  return {
+    syncWorkflows,
+    startRun,
+    advanceRun,
+    claimStep,
+    completeStep,
+    failStep,
+    close: () => db.destroy(),
+  };
+}

@@ -1,0 +1,344 @@
+// Replaying a workflow function is plain code over plain data, so these need no
+// database or workers.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import {
+  advance,
+  locate,
+  StepFailedError,
+  type ReplayRequest,
+  type SavedStep,
+  type StepRunContext,
+  type WorkflowFunction,
+} from "../src/index.ts";
+
+/** A replay request for a function, with nothing saved unless given. */
+function requestFor<Input>(
+  run: WorkflowFunction<Input>,
+  steps: Record<string, SavedStep> = {},
+  input?: Input,
+): ReplayRequest<Input> {
+  return { run, runId: "run-1", input: input as Input, steps };
+}
+
+const succeeded = (output: unknown): SavedStep => ({ status: "succeeded", output });
+const open: SavedStep = { status: "open" };
+const failed = (error = "boom"): SavedStep => ({ status: "failed", error });
+
+/** A step function that must never be called: replaying runs no step. */
+const mustNotRun = () => {
+  throw new Error("a step ran during a replay");
+};
+
+test("a function that asks for nothing completes with what it returns", async () => {
+  assert.deepEqual(await advance(requestFor(async () => "done")), {
+    kind: "completed",
+    output: "done",
+  });
+  // Not async at all.
+  assert.deepEqual(await advance(requestFor(() => 42)), { kind: "completed", output: 42 });
+});
+
+test("a function parks on the first step it has no result for", async () => {
+  const decision = await advance(
+    requestFor(async (ctx) => {
+      await ctx.step("first", mustNotRun);
+      await ctx.step("second", mustNotRun);
+    }),
+  );
+
+  assert.deepEqual(decision, { kind: "parked", requested: ["first"], waitingOn: ["first"] });
+});
+
+test("saved steps hand back their outputs without running, and the function goes on", async () => {
+  const run: WorkflowFunction = async (ctx) => {
+    const first = await ctx.step<number>("first", mustNotRun);
+    const second = await ctx.step<number>("second", mustNotRun);
+    return ctx.step("third", () => first + second);
+  };
+
+  assert.deepEqual(await advance(requestFor(run, { first: succeeded(1) })), {
+    kind: "parked",
+    requested: ["second"],
+    waitingOn: ["second"],
+  });
+  assert.deepEqual(await advance(requestFor(run, { first: succeeded(1), second: succeeded(2) })), {
+    kind: "parked",
+    requested: ["third"],
+    waitingOn: ["third"],
+  });
+  assert.deepEqual(
+    await advance(
+      requestFor(run, { first: succeeded(1), second: succeeded(2), third: succeeded(3) }),
+    ),
+    { kind: "completed", output: 3 },
+  );
+});
+
+test("a step that is already open is waited on, not requested again", async () => {
+  const decision = await advance(
+    requestFor(async (ctx) => ctx.step("only", mustNotRun), { only: open }),
+  );
+
+  assert.deepEqual(decision, { kind: "parked", requested: [], waitingOn: ["only"] });
+});
+
+test("steps asked for together are requested together, and the function goes on only when all are saved", async () => {
+  const run: WorkflowFunction = async (ctx) => {
+    const [left, right] = await Promise.all([
+      ctx.step<string>("left", mustNotRun),
+      ctx.step<string>("right", mustNotRun),
+    ]);
+    return ctx.step("join", () => left + right);
+  };
+
+  assert.deepEqual(await advance(requestFor(run)), {
+    kind: "parked",
+    requested: ["left", "right"],
+    waitingOn: ["left", "right"],
+  });
+  // One of the two has finished: nothing new to do.
+  assert.deepEqual(await advance(requestFor(run, { left: succeeded("l"), right: open })), {
+    kind: "parked",
+    requested: [],
+    waitingOn: ["right"],
+  });
+  assert.deepEqual(
+    await advance(requestFor(run, { left: succeeded("l"), right: succeeded("r") })),
+    { kind: "parked", requested: ["join"], waitingOn: ["join"] },
+  );
+});
+
+test("a failed step throws where it was asked for, and uncaught it fails the run", async () => {
+  const decision = await advance(
+    requestFor(
+      async (ctx) => {
+        await ctx.step("charge", mustNotRun);
+        await ctx.step("ship", mustNotRun);
+      },
+      { charge: failed("card declined") },
+    ),
+  );
+
+  assert.deepEqual(decision, { kind: "failed", error: "card declined", step: "charge" });
+});
+
+test("a function can catch a step's failure and carry on", async () => {
+  let caught: unknown;
+  const run: WorkflowFunction = async (ctx) => {
+    try {
+      await ctx.step("charge", mustNotRun);
+    } catch (err) {
+      caught = err;
+      await ctx.step("refund", mustNotRun);
+      return "refunded";
+    }
+    return "charged";
+  };
+
+  assert.deepEqual(await advance(requestFor(run, { charge: failed("card declined") })), {
+    kind: "parked",
+    requested: ["refund"],
+    waitingOn: ["refund"],
+  });
+  assert.ok(caught instanceof StepFailedError);
+  assert.equal(caught.step, "charge");
+  assert.equal(caught.message, "card declined");
+
+  assert.deepEqual(await advance(requestFor(run, { charge: failed(), refund: succeeded(null) })), {
+    kind: "completed",
+    output: "refunded",
+  });
+});
+
+test("a function's own error fails the run", async () => {
+  assert.deepEqual(
+    await advance(
+      requestFor(async () => {
+        throw new TypeError("x is not a function");
+      }),
+    ),
+    { kind: "failed", error: "x is not a function" },
+  );
+  // Thrown before any await, by a function that isn't async.
+  assert.deepEqual(
+    await advance(
+      requestFor(() => {
+        throw "not even an Error"; // oxlint-disable-line no-throw-literal
+      }),
+    ),
+    { kind: "failed", error: "not even an Error" },
+  );
+});
+
+test("a failed step that is asked for but not waited on is not an unhandled rejection", async () => {
+  const unhandled: unknown[] = [];
+  const listener = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", listener);
+  try {
+    const decision = await advance(
+      requestFor(
+        async (ctx) => {
+          void ctx.step("ignored", mustNotRun);
+          await ctx.step("awaited", mustNotRun);
+        },
+        { ignored: failed() },
+      ),
+    );
+    await nextTurn();
+
+    assert.equal(decision.kind, "parked");
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
+});
+
+test("a step name used twice fails the run, even if the function catches everything", async () => {
+  const decision = await advance(
+    requestFor(async (ctx) => {
+      try {
+        await Promise.all([ctx.step("same", mustNotRun), ctx.step("same", mustNotRun)]);
+      } catch {
+        // Swallowing must not hide the mistake.
+      }
+    }),
+  );
+
+  assert.deepEqual(decision, {
+    kind: "failed",
+    error: "A step name was used more than once: same",
+  });
+});
+
+test("a step without a name fails the run", async () => {
+  for (const name of ["", "  ", undefined as unknown as string]) {
+    assert.deepEqual(await advance(requestFor(async (ctx) => ctx.step(name, mustNotRun))), {
+      kind: "failed",
+      error: "A step needs a name",
+    });
+  }
+});
+
+test("a function that doesn't ask again for a saved step fails the run", async () => {
+  // The run saved "old-name"; the code now calls the step something else.
+  const decision = await advance(
+    requestFor(async (ctx) => ctx.step("new-name", mustNotRun), { "old-name": succeeded(1) }),
+  );
+
+  assert.deepEqual(decision, {
+    kind: "failed",
+    error: "The workflow didn't ask again for steps it asked for before: old-name",
+  });
+});
+
+test("a function whose path depends on which step finished first is caught", async () => {
+  const run: WorkflowFunction = async (ctx) => {
+    const winner = await Promise.race([
+      ctx.step<string>("fast", mustNotRun),
+      ctx.step<string>("slow", mustNotRun),
+    ]);
+    return ctx.step(`after-${winner}`, mustNotRun);
+  };
+
+  // "slow" happened to finish first, so the run went on to after-slow.
+  const first = await advance(requestFor(run, { fast: open, slow: succeeded("slow") }));
+  assert.deepEqual(first, {
+    kind: "parked",
+    requested: ["after-slow"],
+    waitingOn: ["fast", "after-slow"],
+  });
+
+  // With both saved, the race picks "fast": a different path from the one taken.
+  const second = await advance(
+    requestFor(run, { fast: succeeded("fast"), slow: succeeded("slow"), "after-slow": open }),
+  );
+  assert.deepEqual(second, {
+    kind: "failed",
+    error: "The workflow didn't ask again for steps it asked for before: after-slow",
+  });
+});
+
+test("a function waiting on something that isn't a step fails the run", async () => {
+  const decision = await advance(
+    requestFor(
+      async (ctx) => {
+        await ctx.step("first", mustNotRun);
+        await new Promise(() => {}); // stands for a timer or a request
+      },
+      { first: succeeded(1) },
+    ),
+  );
+
+  assert.deepEqual(decision, {
+    kind: "failed",
+    error: "The workflow is waiting on something that isn't a step",
+  });
+});
+
+test("a step may be named like something every object has", async () => {
+  const run: WorkflowFunction = async (ctx) => ctx.step("toString", mustNotRun);
+
+  assert.deepEqual(await advance(requestFor(run)), {
+    kind: "parked",
+    requested: ["toString"],
+    waitingOn: ["toString"],
+  });
+  assert.deepEqual(await advance(requestFor(run, { toString: succeeded("ok") })), {
+    kind: "completed",
+    output: "ok",
+  });
+});
+
+test("locate finds a step's code behind saved steps, with the values those steps produced", async () => {
+  const run: WorkflowFunction<{ factor: number }> = async (ctx) => {
+    const base = await ctx.step<number>("base", mustNotRun);
+    return ctx.step("scaled", () => base * ctx.input.factor);
+  };
+  const request = requestFor(run, { base: succeeded(21), scaled: open }, { factor: 2 });
+
+  const fn = await locate({ request, step: "scaled" });
+
+  assert.equal(await fn?.({} as StepRunContext), 42);
+});
+
+test("locate finds one of several steps asked for together", async () => {
+  const run: WorkflowFunction = async (ctx) =>
+    Promise.all([ctx.step("left", () => "l"), ctx.step("right", () => "r")]);
+  const request = requestFor(run, { left: open, right: open });
+
+  assert.equal(await (await locate({ request, step: "right" }))?.({} as StepRunContext), "r");
+});
+
+test("locate returns undefined for a step the function never reaches", async () => {
+  const run: WorkflowFunction = async (ctx) => {
+    await ctx.step("first", mustNotRun);
+    await ctx.step("second", mustNotRun);
+  };
+
+  // Not reached yet: "first" has no result, so the function is still waiting there.
+  assert.equal(
+    await locate({ request: requestFor(run, { first: open }), step: "second" }),
+    undefined,
+  );
+  // Not in this code at all.
+  assert.equal(
+    await locate({ request: requestFor(run, { first: succeeded(1) }), step: "third" }),
+    undefined,
+  );
+});
+
+test("a run with a thousand saved steps replays to the end", async () => {
+  const run: WorkflowFunction = async (ctx) => {
+    let total = 0;
+    for (let i = 0; i < 1000; i++) total += await ctx.step<number>(`step-${i}`, mustNotRun);
+    return total;
+  };
+  const steps = Object.fromEntries(
+    Array.from({ length: 1000 }, (_, i) => [`step-${i}`, succeeded(1)]),
+  );
+
+  assert.deepEqual(await advance(requestFor(run, steps)), { kind: "completed", output: 1000 });
+});
