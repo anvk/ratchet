@@ -1,5 +1,5 @@
 import type { FastifyReply } from "fastify";
-import type { ErrorResponse, WorkflowLabels } from "./api.types.ts";
+import type { ErrorResponse, OutlineStep, WorkflowLabels } from "./api.types.ts";
 
 /** A value after JSON serialization: dates become ISO strings. */
 export type ToJson<T> = T extends Date
@@ -61,6 +61,25 @@ export function stepLabel({
   return found
     ? { title: found.title, description: found.description }
     : { title: titleFromName(step), description: null };
+}
+
+/**
+ * The steps the app's labels describe for a workflow, in the order they are
+ * written, each with the steps it follows. Empty if the app gave no labels.
+ */
+export function workflowOutline({
+  labels,
+  workflow,
+}: {
+  labels: Record<string, WorkflowLabels> | undefined;
+  workflow: string;
+}): OutlineStep[] {
+  return Object.entries(labels?.[workflow]?.steps ?? {}).map(([name, step]) => ({
+    name,
+    title: step.title,
+    description: step.description,
+    after: step.after ?? [],
+  }));
 }
 
 /** Sends an ErrorResponse with the given status. */

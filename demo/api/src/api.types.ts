@@ -28,8 +28,22 @@ export interface Preset<Input extends object = object> {
 export interface WorkflowLabels {
   title: string;
   description: string;
-  /** By step name. */
-  steps: Record<string, { title: string; description: string }>;
+  /**
+   * By step name. `after` names the steps this one follows, for drawing the
+   * workflow. It is the app's own description of its workflow: nothing checks
+   * it against what the workflow's code does.
+   */
+  steps: Record<string, { title: string; description: string; after?: string[] }>;
+}
+
+/** A step as the app's labels describe it: its text, and the steps it follows. */
+export interface OutlineStep {
+  name: string;
+  title: string;
+  /** Null if the app's labels have none for this step. */
+  description: string | null;
+  /** The steps the labels say this one follows. Empty for one that starts the workflow. */
+  after: string[];
 }
 
 /**
@@ -44,10 +58,11 @@ export interface WorkflowInfo {
   /** Empty if the app gave none for this workflow. */
   presets: Preset[];
   /**
-   * The steps the app's labels name for this workflow. A workflow is code, so
-   * this is not a list of what a run will do: a run asks for steps as it goes.
+   * The steps the app's labels name for this workflow, with what each follows.
+   * A workflow is code, so this is the app's description of it, not a list of
+   * what a run will do: a run asks for steps as it goes.
    */
-  steps: { name: string; title: string; description: string | null }[];
+  steps: OutlineStep[];
 }
 
 export interface WorkflowsResponse {
@@ -115,7 +130,11 @@ export interface Step {
   finished_at: string | null;
 }
 
-/** `GET /runs/:id`, with steps ordered by position. `404` if the run doesn't exist. */
+/**
+ * `GET /runs/:id`, with steps ordered by position. `outline` is how the app's
+ * labels describe the run's workflow, whether or not the run has reached each
+ * step; empty if the app gave no labels. `404` if the run doesn't exist.
+ */
 export interface RunDetail {
   run: Omit<RunSummary, "steps_total" | "steps_done"> & {
     input: unknown;
@@ -126,6 +145,7 @@ export interface RunDetail {
     workflow_description: string | null;
   };
   steps: Step[];
+  outline: OutlineStep[];
 }
 
 /**

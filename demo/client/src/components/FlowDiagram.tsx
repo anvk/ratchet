@@ -1,7 +1,6 @@
 import { Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from "@xyflow/react";
-import type { Step } from "@ratchet/api/types";
 import { STEP_STATUS_LABELS, type StepDisplayStatus } from "../constants/statuses";
-import { stepDisplayStatus } from "../utils/steps";
+import { stepDepths, stepDisplayStatus, unreachedLabel, type DiagramStep } from "../utils/steps";
 
 const ICONS: Record<StepDisplayStatus, string> = {
   ready: "○",
@@ -21,30 +20,36 @@ const COLORS: Record<StepDisplayStatus, string> = {
   skipped: "border-grey border-dashed bg-grey-soft text-grey",
 };
 
-/** Space between one step's card and the next, in pixels. */
+/** A step in the workflow's outline that the run hasn't asked for. */
+const UNREACHED_COLORS = "border-line border-dashed bg-surface text-muted";
+
+/** Space between columns and between cards stacked in one column, in pixels. */
 const COLUMN_WIDTH = 260;
+const ROW_HEIGHT = 90;
 
-type StepNode = Node<{ step: Step; selected: boolean }, "step">;
+type StepNode = Node<{ card: DiagramStep; selected: boolean; runFinished: boolean }, "step">;
 
-function StepCard({ data: { step, selected } }: NodeProps<StepNode>) {
-  const status = stepDisplayStatus(step);
+function StepCard({ data: { card, selected, runFinished } }: NodeProps<StepNode>) {
+  const { step } = card;
+  // A step the run hasn't asked for has no status of its own.
+  const status = step ? stepDisplayStatus(step) : null;
   return (
     <div
-      className={`w-52.5 cursor-pointer rounded-lg border-[1.5px] px-3 py-2.5 transition-colors duration-250 ${COLORS[status]} ${selected ? "outline-2 outline-offset-2 outline-accent" : ""}`}
-      title={step.description ?? undefined}
+      className={`w-52.5 cursor-pointer rounded-lg border-[1.5px] px-3 py-2.5 transition-colors duration-250 ${status ? COLORS[status] : UNREACHED_COLORS} ${selected ? "outline-2 outline-offset-2 outline-accent" : ""}`}
+      title={card.description ?? undefined}
     >
       <Handle type="target" position={Position.Left} isConnectable={false} />
       <div className="flex items-center gap-1.75 font-semibold">
         <span className="w-3.5 text-center" aria-hidden>
-          {ICONS[status]}
+          {status ? ICONS[status] : "·"}
         </span>
-        <span className={step.status === "skipped" ? "line-through" : ""}>{step.title}</span>
+        <span className={step?.status === "skipped" ? "line-through" : ""}>{card.title}</span>
       </div>
       <div className="mt-0.5 text-xs/normal">
-        {STEP_STATUS_LABELS[status]}
-        {step.worker_id ? ` · ${step.worker_id}` : ""}
+        {status ? STEP_STATUS_LABELS[status] : unreachedLabel(runFinished)}
+        {step?.worker_id ? ` · ${step.worker_id}` : ""}
         {/* A step runs again after a retryable error or a lost lease. */}
-        {step.attempt > 1 ? ` · attempt ${step.attempt}` : ""}
+        {step && step.attempt > 1 ? ` · attempt ${step.attempt}` : ""}
       </div>
       <Handle type="source" position={Position.Right} isConnectable={false} />
     </div>
@@ -54,30 +59,43 @@ function StepCard({ data: { step, selected } }: NodeProps<StepNode>) {
 const nodeTypes = { step: StepCard };
 
 export function FlowDiagram({
-  steps,
+  cards,
   selectedStepName,
+  runFinished,
   onSelect,
 }: {
-  steps: Step[];
+  cards: DiagramStep[];
   selectedStepName: string | null;
+  /** Whether the run is over, so a step it never reached won't be reached. */
+  runFinished: boolean;
   onSelect: (name: string) => void;
 }) {
-  // The diagram shows the steps a run has asked for so far, in the order it
-  // asked, and grows as the run goes: a workflow is code, so its later steps
-  // aren't known until it asks for them.
-  const nodes: StepNode[] = steps.map((step, i) => ({
-    id: step.name,
-    type: "step",
-    position: { x: i * COLUMN_WIDTH, y: 0 },
-    data: { step, selected: step.name === selectedStepName },
-  }));
+  // One column per depth, so steps drawn side by side are stacked, centred on
+  // the same line as the steps before and after them.
+  const depths = stepDepths(cards);
+  const columns = new Map<number, DiagramStep[]>();
+  for (const card of cards) {
+    const depth = depths.get(card.name) ?? 0;
+    columns.set(depth, [...(columns.get(depth) ?? []), card]);
+  }
+  const nodes: StepNode[] = [...columns].flatMap(([depth, column]) =>
+    column.map((card, row) => ({
+      id: card.name,
+      type: "step",
+      position: { x: depth * COLUMN_WIDTH, y: (row - (column.length - 1) / 2) * ROW_HEIGHT },
+      data: { card, selected: card.name === selectedStepName, runFinished },
+    })),
+  );
 
-  const edges: Edge[] = steps.slice(1).map((step, i) => ({
-    id: `${steps[i].name}-${step.name}`,
-    source: steps[i].name,
-    target: step.name,
-    animated: step.status === "running",
-  }));
+  // An arrow runs to a step from each step it follows.
+  const edges: Edge[] = cards.flatMap((card) =>
+    card.after.map((earlier) => ({
+      id: `${earlier}-${card.name}`,
+      source: earlier,
+      target: card.name,
+      animated: card.step?.status === "running",
+    })),
+  );
 
   return (
     <div className="h-60 rounded-lg border border-line bg-surface">

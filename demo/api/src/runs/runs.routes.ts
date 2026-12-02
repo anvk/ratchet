@@ -2,7 +2,7 @@ import { UnknownWorkflowError, type WorkflowEngine } from "@ratchet/engine";
 import type { FastifyInstance } from "fastify";
 import type { EventsResponse, RunDetail, RunsResponse, StartRunResponse } from "../api.types.ts";
 import type { ApiOptions } from "../app.ts";
-import { sendError, stepLabel, toJson, workflowLabel } from "../api.utils.ts";
+import { sendError, stepLabel, toJson, workflowLabel, workflowOutline } from "../api.utils.ts";
 import { getRun, listRunEvents, listRuns } from "./runs.queries.ts";
 import { listRunsQuery, runParams, startRunBody } from "./runs.schemas.ts";
 
@@ -56,6 +56,7 @@ export function runsRoutes({
         ...step,
         ...stepLabel({ labels, workflow: run.run.workflow, step: step.name }),
       })),
+      outline: workflowOutline({ labels, workflow: run.run.workflow }),
     });
     return body;
   });

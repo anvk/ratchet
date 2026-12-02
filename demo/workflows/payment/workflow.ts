@@ -55,7 +55,7 @@ export default describeWorkflow<PaymentInput>({
   version: "1",
   title: "Process a payment",
   description:
-    "Takes a fake payment through account, risk and sanctions checks, then posts it to the ledger.",
+    "Takes a fake payment through account checks, runs the risk and sanctions checks side by side, then posts it to the ledger.",
   steps: {
     "receive-payment": {
       title: "Receive payment",
@@ -64,19 +64,23 @@ export default describeWorkflow<PaymentInput>({
     "validate-account": {
       title: "Validate account",
       description: "Checks that the sender has enough funds.",
+      after: ["receive-payment"],
     },
     "score-risk": {
       title: "Score risk",
       description: "Runs a Monte Carlo simulation and declines payments that score above 85.",
+      after: ["validate-account"],
     },
     "screen-sanctions": {
       title: "Screen sanctions",
       description:
         "Checks both parties against a fake government sanctions list. The vendor sometimes times out, so it's retried.",
+      after: ["validate-account"],
     },
     "post-ledger": {
       title: "Post to ledger",
       description: "Writes matching debit and credit entries.",
+      after: ["score-risk", "screen-sanctions"],
     },
   },
   async run(ctx) {
@@ -100,33 +104,38 @@ export default describeWorkflow<PaymentInput>({
         }),
       ),
     );
-    const risk = await ctx.step(
-      "score-risk",
-      (step) =>
-        finalIfDeclined(
-          scoreRisk({
-            simulation: simulationFor({ step, input }),
-            // Only the first attempt, so the next one, on another worker, succeeds.
-            overloaded: input.overloadRisk === true && step.attempt === 1,
-          }),
-        ),
-      // A risk check blocks its worker for 3 to 4.5 seconds, so no heartbeat
-      // can run until it ends. 10 seconds is twice the slowest normal check,
-      // and recovers a stuck one sooner than the engine's 30-second default.
-      { leaseMs: 10_000 },
-    );
-    await ctx.step(
-      "screen-sanctions",
-      (step) =>
-        finalIfDeclined(
-          screenSanctions({
-            simulation: simulationFor({ step, input }),
-            timesOut: step.attempt <= (input.vendorTimeouts ?? 0),
-          }),
-        ),
-      // A flaky vendor gets more tries, starting half a second apart.
-      { maxAttempts: 4, backoffMs: 500 },
-    );
+    // Neither check needs the other's answer, so they are asked for together
+    // and run side by side, on any two workers. If either declines, the
+    // payment fails at once and the other check's result is no longer wanted.
+    const [risk] = await Promise.all([
+      ctx.step(
+        "score-risk",
+        (step) =>
+          finalIfDeclined(
+            scoreRisk({
+              simulation: simulationFor({ step, input }),
+              // Only the first attempt, so the next one, on another worker, succeeds.
+              overloaded: input.overloadRisk === true && step.attempt === 1,
+            }),
+          ),
+        // A risk check blocks its worker for 3 to 4.5 seconds, so no heartbeat
+        // can run until it ends. 10 seconds is twice the slowest normal check,
+        // and recovers a stuck one sooner than the engine's 30-second default.
+        { leaseMs: 10_000 },
+      ),
+      ctx.step(
+        "screen-sanctions",
+        (step) =>
+          finalIfDeclined(
+            screenSanctions({
+              simulation: simulationFor({ step, input }),
+              timesOut: step.attempt <= (input.vendorTimeouts ?? 0),
+            }),
+          ),
+        // A flaky vendor gets more tries, starting half a second apart.
+        { maxAttempts: 4, backoffMs: 500 },
+      ),
+    ]);
 
     await ctx.step("post-ledger", (step) =>
       postLedger({

@@ -22,8 +22,13 @@ export default describeWorkflow<GreetingInput>({
     "write-message": {
       title: "Write message",
       description: "Builds the greeting from the previous step's output.",
+      after: ["choose-recipient"],
     },
-    "send-message": { title: "Send message", description: "Pretends to deliver the message." },
+    "send-message": {
+      title: "Send message",
+      description: "Pretends to deliver the message.",
+      after: ["write-message"],
+    },
   },
   async run(ctx) {
     const scale = ctx.input.timeScale ?? 1;

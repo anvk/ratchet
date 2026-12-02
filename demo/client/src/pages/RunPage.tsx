@@ -5,7 +5,7 @@ import { useRunEvents } from "../hooks/queries/useRunEvents";
 import { isRunFinished } from "../utils/runs";
 import type { Step } from "@ratchet/api/types";
 import { FAILURE_REASON_LABELS } from "../constants/statuses";
-import { stepDisplayStatus } from "../utils/steps";
+import { diagramSteps, stepDisplayStatus, unreachedLabel, type DiagramStep } from "../utils/steps";
 import { FlowDiagram } from "../components/FlowDiagram";
 import { Elapsed } from "../components/Elapsed";
 import { EventPill } from "../components/EventPill";
@@ -56,6 +56,20 @@ function StepDetail({ step }: { step: Step }) {
   );
 }
 
+/** The details of a step in the workflow's outline that the run hasn't asked for. */
+function UnreachedStepDetail({ card, runFinished }: { card: DiagramStep; runFinished: boolean }) {
+  return (
+    <Panel>
+      <h2 className="mb-3 font-semibold">{card.title}</h2>
+      {card.description && <p className="-mt-1.5 mb-3 text-muted">{card.description}</p>}
+      <p className="text-muted">
+        {unreachedLabel(runFinished)}: the workflow {runFinished ? "didn't ask" : "hasn't asked"}{" "}
+        for this step.
+      </p>
+    </Panel>
+  );
+}
+
 export function RunPage() {
   const { id = "" } = useParams();
   const [pickedStepName, setPickedStepName] = useState<string | null>(null);
@@ -74,12 +88,15 @@ export function RunPage() {
   }
   if (!data) return <p className="p-8 text-center text-muted">Loading…</p>;
 
-  const { run, steps } = data;
+  const { run, steps, outline } = data;
+  const cards = diagramSteps({ outline, steps });
   const runningStep = steps.find((s) => s.status === "running");
   const failedStep = steps.find((s) => s.status === "failed");
-  // Undefined until the workflow has asked for its first step.
-  const selectedStep =
-    steps.find((s) => s.name === pickedStepName) ?? runningStep ?? failedStep ?? steps.at(-1);
+  // The card that was clicked, else the step where the run is. Undefined when
+  // nothing was clicked and the workflow hasn't asked for its first step.
+  const selected =
+    cards.find((card) => card.name === pickedStepName) ??
+    cards.find((card) => card.name === (runningStep ?? failedStep ?? steps.at(-1))?.name);
 
   return (
     <>
@@ -109,8 +126,9 @@ export function RunPage() {
       {run.error && <ErrorMessage>{run.error}</ErrorMessage>}
 
       <FlowDiagram
-        steps={steps}
-        selectedStepName={selectedStep?.name ?? null}
+        cards={cards}
+        selectedStepName={selected?.name ?? null}
+        runFinished={finished}
         onSelect={setPickedStepName}
       />
 
@@ -124,8 +142,10 @@ export function RunPage() {
       )}
 
       <div className="mt-4 grid grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-4 max-[720px]:grid-cols-1">
-        {selectedStep ? (
-          <StepDetail step={selectedStep} />
+        {selected?.step ? (
+          <StepDetail step={selected.step} />
+        ) : selected ? (
+          <UnreachedStepDetail card={selected} runFinished={finished} />
         ) : (
           <Panel>
             <p className="text-muted">No steps yet: the workflow hasn't asked for one.</p>

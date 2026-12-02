@@ -9,10 +9,12 @@ Here's the whole engine from the ground up, using one example throughout: the fa
 A **workflow** is a function that asks for **steps**, one piece of work at a time:
 
 ```
-receive-payment → validate-account → score-risk → screen-sanctions → post-ledger
+                                     ┌→ score-risk ──────┐
+receive-payment → validate-account ──┤                   ├→ post-ledger
+                                     └→ screen-sanctions ┘
 ```
 
-Running this by hand would be easy: call five functions in a row. The hard part is everything that can go wrong in real life:
+Running this by hand would be easy: call five functions. The hard part is everything that can go wrong in real life:
 
 - The process crashes halfway. Which steps already happened?
 - You run 3 worker processes for speed. How do you stop two of them doing the same step?
@@ -35,8 +37,11 @@ defineWorkflow({
     const payment = await ctx.step("receive-payment", () => receivePayment(...));
     await ctx.step("validate-account", () =>
       validateAccount({ amountCents: payment.amountCents, ... }));
-    const risk = await ctx.step("score-risk", () => scoreRisk(...));
-    await ctx.step("screen-sanctions", () => screenSanctions(...));
+    // Asked for together, so the two checks run side by side.
+    const [risk] = await Promise.all([
+      ctx.step("score-risk", () => scoreRisk(...)),
+      ctx.step("screen-sanctions", () => screenSanctions(...)),
+    ]);
     await ctx.step("post-ledger", () => postLedger({ ...payment, ... }));
     return { paymentId: payment.paymentId, risk: risk.score };
   },
@@ -254,9 +259,9 @@ Here's the payment run with the "Sanctions match" preset:
 ```
 receive-payment   ✅ succeeded
 validate-account  ✅ succeeded
-score-risk        ✅ succeeded
 screen-sanctions  ❌ failed: "Sanctions list match"
                   → the function threw, so the run failed
+score-risk        – skipped, if it was still running: the run is over
 ```
 
 `post-ledger` isn't in the list at all. The function never got that far, so the step was never asked for.
@@ -265,7 +270,16 @@ screen-sanctions  ❌ failed: "Sanctions list match"
 
 **A run lasts exactly as long as its function.** When the function returns or throws, the run is over. Any step it asked for that hasn't finished becomes **`skipped`**. One that was still running finds out at its next heartbeat, and its result is refused.
 
-**Why lock the run?** A function can ask for several steps together (`await Promise.all([ctx.step("a", …), ctx.step("b", …)])`), and two workers can finish them at the same moment. The lock makes them take turns. The second one replays with both results saved, so the step after them is asked for once, not twice.
+**Steps side by side.** The payment asks for `score-risk` and `screen-sanctions` in one `Promise.all`, without waiting in between. One replay asks for both, so both become **`ready`** together, and two workers can take one each. Nothing was declared: the function just didn't wait.
+
+```
+0s   validate-account succeeds → replay asks for score-risk and screen-sanctions
+0s   worker-1 claims score-risk, worker-2 claims screen-sanctions
+3s   screen-sanctions succeeds → replay: score-risk has no result yet, nothing new
+4s   score-risk succeeds       → replay: both are saved, so it asks for post-ledger
+```
+
+**Why lock the run?** Those two steps can finish at the same moment, on two workers. Without care, each replay would see only its own step's result and decide "still waiting for the other", and `post-ledger` would never be asked for. Or both would see both and ask for it twice. The lock makes them take turns. Whichever goes second replays with both results saved, so the step after them is asked for once.
 
 **Why does every change write an event in the same transaction?** The `events` table is the run's diary, which is the event list on the run page. Because the diary entry and the state change are saved together, the diary can never disagree with the current state.
 
@@ -407,7 +421,7 @@ The store has rows but not your code, so the methods that advance a run are hand
 
 - **A failed run stays failed.** After fixing what broke it, you start a new run; a failed one can't be carried on from where it stopped.
 - **A step can run for as long as it likes.** Nothing cuts off an attempt that never returns, as long as its worker keeps sending heartbeats.
-- **The diagram is a row.** The dashboard draws a run's steps in the order it asked for them, so steps asked for together look as if they ran one after another.
+- **The engine doesn't know a workflow's shape.** It learns each step when the function asks for it. The diagram in the demo's dashboard is drawn from a description each demo workflow writes by hand, next to its code.
 
 These and the rest are listed in `workflowEngine/guarantees.md`.
 

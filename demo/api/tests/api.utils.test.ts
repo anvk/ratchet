@@ -8,6 +8,7 @@ import {
   titleFromName,
   toJson,
   workflowLabel,
+  workflowOutline,
   type ToJson,
 } from "../src/api.utils.ts";
 
@@ -142,4 +143,28 @@ test("sendError replies with the status and a body holding only the error", () =
   } as unknown as FastifyReply;
   sendError({ reply, status: 404, error: "Run not found" });
   assert.deepEqual(sent, { status: 404, body: { error: "Run not found" } });
+});
+
+test("workflowOutline lists the described steps in the order written, with what each follows", () => {
+  const outlined: Record<string, WorkflowLabels> = {
+    order: {
+      title: "Process an order",
+      description: "Charges and ships.",
+      steps: {
+        load: { title: "Load", description: "Loads the order." },
+        charge: { title: "Charge", description: "Charges the card.", after: ["load"] },
+        ship: { title: "Ship", description: "Ships it.", after: ["charge"] },
+      },
+    },
+  };
+  assert.deepEqual(workflowOutline({ labels: outlined, workflow: "order" }), [
+    { name: "load", title: "Load", description: "Loads the order.", after: [] },
+    { name: "charge", title: "Charge", description: "Charges the card.", after: ["load"] },
+    { name: "ship", title: "Ship", description: "Ships it.", after: ["charge"] },
+  ]);
+});
+
+test("workflowOutline is empty for a workflow the app gave no labels for", () => {
+  assert.deepEqual(workflowOutline({ labels: undefined, workflow: "order" }), []);
+  assert.deepEqual(workflowOutline({ labels: {}, workflow: "order" }), []);
 });
