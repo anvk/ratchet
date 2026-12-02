@@ -49,11 +49,6 @@ running; none of it is needed to use the engine.
 | `demo/api/`       | HTTP API for the dashboard. Reads the engine's tables directly and makes every change through the engine        |
 | `demo/client/`    | The dashboard: runs list, live step diagram and event log, driven only by the HTTP API                          |
 
-The diagram is the demo's own. The engine learns a workflow's steps as its
-code asks for them, so each demo workflow describes its steps by hand, with
-what each one follows, and the dashboard draws that and fills it in as a run
-goes. Nothing checks the description against the code.
-
 ## Use the engine
 
 ### Define a workflow
