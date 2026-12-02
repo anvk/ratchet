@@ -98,6 +98,7 @@ export function createWorkflowEngine({
       if (!definition) return Promise.reject(new UnknownWorkflowError(workflow));
       return store.startRun({ definition, input, idempotencyKey });
     },
+    redriveRun: (runId) => store.redriveRun({ runId }),
     runWorker: ({ workerId } = {}) =>
       track(
         runWorker({

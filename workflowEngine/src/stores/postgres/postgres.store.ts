@@ -1,6 +1,6 @@
 import { sql } from "kysely";
 import { db, type Tx } from "./db/index.ts";
-import { retryDelayMs } from "../../workflowEngine.utils.ts";
+import { canRedrive, retryDelayMs } from "../../workflowEngine.utils.ts";
 import type { FailureReason } from "../../workflowEngine.constants.ts";
 import type {
   AdvanceRun,
@@ -538,7 +538,7 @@ async function completeStep({
 
 /**
  * A step's own retry settings, from where the workflow asked for it, or the
- * defaults.
+ * defaults. Undefined if the step is gone, because its run was redriven.
  */
 async function retryPolicy({
   trx,
@@ -553,7 +553,8 @@ async function retryPolicy({
     .selectFrom("step_runs")
     .select(["max_attempts", "backoff_ms"])
     .where("id", "=", stepRunId)
-    .executeTakeFirstOrThrow();
+    .executeTakeFirst();
+  if (!step) return undefined;
   return {
     maxAttempts: step.max_attempts ?? defaults.maxAttempts,
     backoffMs: step.backoff_ms ?? defaults.backoffMs,
@@ -583,6 +584,7 @@ async function failStep({
   return db.transaction().execute(async (trx) => {
     await lockRun({ trx, runId: claim.runId });
     const policy = await retryPolicy({ trx, stepRunId: claim.stepRunId, defaults });
+    if (!policy) return { recorded: false, retryInMs: null, failureReason: null };
 
     if (!final && claim.attempt < policy.maxAttempts) {
       const retryInMs = retryDelayMs({
@@ -698,7 +700,8 @@ async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Pro
         workerId,
       });
 
-      const { maxAttempts } = await retryPolicy({ trx, stepRunId: step.id, defaults });
+      // The step is locked, so it exists.
+      const { maxAttempts } = (await retryPolicy({ trx, stepRunId: step.id, defaults }))!;
       if (step.attempt >= maxAttempts) {
         // A step that keeps losing its worker (crashing it, say) stops here.
         const error = `Lost its worker on attempt ${step.attempt} of ${maxAttempts}`;
@@ -746,6 +749,44 @@ async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Pro
   return swept;
 }
 
+/**
+ * Resumes a run that failed for a redrivable reason, and returns whether it
+ * did. Steps that succeeded keep their outputs and never run again. Every
+ * other step is deleted, and the run is marked: when its code runs again it
+ * gets the saved outputs back, reaches the point where it stopped, and asks
+ * for the missing steps afresh, exactly as on a first run.
+ *
+ * Deleting is safe against a worker still holding one of those steps. Its
+ * claim names the row, and the row is gone, so its heartbeat fails and its
+ * result is refused. What happened before stays in the run's events.
+ */
+async function redriveRun({ runId }: { runId: string }): Promise<boolean> {
+  return db.transaction().execute(async (trx) => {
+    // Lock and read in one query: lockRun throws when the row is missing.
+    const run = await trx
+      .selectFrom("workflow_runs")
+      .select(["status", "failure_reason"])
+      .where("id", "=", runId)
+      .forNoKeyUpdate()
+      .executeTakeFirst();
+    if (!run || !canRedrive(run.status, run.failure_reason)) return false;
+
+    await trx
+      .deleteFrom("step_runs")
+      .where("run_id", "=", runId)
+      .where("status", "!=", "succeeded")
+      .execute();
+    await trx
+      .updateTable("workflow_runs")
+      .set({ status: "running", error: null, failure_reason: null, finished_at: null })
+      .where("id", "=", runId)
+      .execute();
+    await emit({ trx, runId, type: "run_redriven" });
+    await markForAdvance({ trx, runId });
+    return true;
+  });
+}
+
 export function createPostgresStore(): WorkflowStore {
   return {
     syncWorkflows,
@@ -756,6 +797,7 @@ export function createPostgresStore(): WorkflowStore {
     failStep,
     extendLease,
     sweepExpiredLeases,
+    redriveRun,
     close: () => db.destroy(),
   };
 }

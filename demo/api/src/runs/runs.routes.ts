@@ -61,6 +61,23 @@ export function runsRoutes({
     return body;
   });
 
+  // Through the engine too: resuming a run changes its steps and writes events.
+  app.post("/runs/:id/redrive", async (req, reply) => {
+    const { id } = runParams.parse(req.params);
+    if (!(await getRun(id))) {
+      return sendError({ reply, status: 404, error: "Run not found" });
+    }
+    if (!(await engine.redriveRun(id))) {
+      return sendError({
+        reply,
+        status: 409,
+        error: "Only a run that failed for a redrivable reason can be redriven",
+      });
+    }
+    const body: StartRunResponse = { id };
+    return body;
+  });
+
   app.get("/runs/:id/events", async (req): Promise<EventsResponse> => {
     const { id } = runParams.parse(req.params);
     return toJson({ events: await listRunEvents(id) });

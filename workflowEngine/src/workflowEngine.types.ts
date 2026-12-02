@@ -275,6 +275,14 @@ export interface WorkflowStore {
     retryInMs: number | null;
     failureReason: FailureReason | null;
   }>;
+  /**
+   * Resumes a run that failed for a reason in REDRIVABLE_FAILURE_REASONS.
+   * Steps that succeeded keep their outputs. Every other step is removed, and
+   * is asked for again, as a new step, when the workflow's code gets back to
+   * it. The run is marked to be advanced. Returns false, changing nothing, for
+   * any other run.
+   */
+  redriveRun(request: { runId: string }): Promise<boolean>;
   /** Releases connections or file handles. */
   close(): Promise<void>;
 }
@@ -336,6 +344,8 @@ export interface WorkflowEngine {
     input?: unknown;
     idempotencyKey?: string;
   }): Promise<string>;
+  /** Resumes a failed run from the steps that didn't succeed. See WorkflowStore.redriveRun. */
+  redriveRun(runId: string): Promise<boolean>;
   /**
    * Runs a worker until the engine is closed. It does two jobs, one at a time:
    * running the code of runs that are marked for it, and claiming and running

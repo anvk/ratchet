@@ -156,6 +156,21 @@ export const engine = createWorkflowEngine({
 });
 ```
 
+### Resume a failed run
+
+Once you've fixed what failed a run, `redriveRun` carries it on from where it
+stopped. Steps that succeeded keep their results and don't run again; the
+workflow's function is run again, gets those results back, and asks for the
+rest afresh.
+
+```ts
+const resumed = await engine.redriveRun(runId); // false if the run can't be redriven
+```
+
+It works for a run that failed with `attempts_exhausted`, `lost_worker`,
+`unknown_step`, `workflow_error` or `nondeterministic`. Not `non_retryable`:
+asking again won't change a decision.
+
 ### Run three kinds of process
 
 They only share the database, so each can run as its own process or

@@ -26,6 +26,11 @@ export class Runs {
     return events;
   }
 
+  /** POST /runs/{id}/redrive: resumes a failed run from the steps that didn't succeed. */
+  redrive(id: string) {
+    return this.client.post<StartRunResponse>(`/runs/${id}/redrive`, {});
+  }
+
   /** POST /runs: starts a run of a workflow and returns its id. */
   start({ workflow, input }: { workflow: string; input: object }) {
     return this.client.post<StartRunResponse>("/runs", { workflow, input });

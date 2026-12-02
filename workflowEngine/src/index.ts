@@ -1,6 +1,7 @@
 export {
   DEFAULT_ENGINE_SETTINGS,
   FINISHED_RUN_STATUSES,
+  REDRIVABLE_FAILURE_REASONS,
   WORKFLOW_RUN_STATUSES,
   type FailureReason,
   type StepRunStatus,
@@ -29,6 +30,7 @@ export type {
 } from "./workflowEngine.types.ts";
 export { advance, locate } from "./workflowEngine.replay.ts";
 export { closeOnSignals, createWorkflowEngine, defineWorkflow } from "./workflowEngine.ts";
+export { canRedrive } from "./workflowEngine.utils.ts";
 export {
   NonRetryableError,
   StepFailedError,

@@ -79,6 +79,17 @@ orchestrator, so they hold while at least one orchestrator is running.
   when the status is `failed` (a database check enforces it): `non_retryable`,
   `attempts_exhausted`, `lost_worker`, `unknown_step`, `workflow_error` or
   `nondeterministic`.
+- **A failed run can be resumed if a fix could cure it.** Redriving a run that
+  failed with `attempts_exhausted`, `lost_worker`, `unknown_step`,
+  `workflow_error` or `nondeterministic` makes it `running` again, as the same
+  run. Steps that succeeded keep their outputs and never run again. Every other
+  step is removed, and asked for again, with fresh attempts, when the
+  workflow's code gets back to it. `non_retryable` runs can't be redriven.
+- **A worker still holding a step from before a redrive can't save over the
+  new one.** Its step is gone, so its heartbeat fails and its result is
+  refused.
+- **A redrive loses no history.** What happened before it stays in the run's
+  events.
 - **A run is told when one of its steps is failed by the orchestrator.** The
   orchestrator never runs your code, so it marks the run, and a worker with the
   run's version runs the code, which may catch the failure.
@@ -115,8 +126,9 @@ orchestrator, so they hold while at least one orchestrator is running.
   worker died stays `running`.
 - **A step that blocks the event loop for longer than its lease loses it,**
   because heartbeats can't run. Give heavy synchronous steps a longer `leaseMs`.
-- **A failed run stays failed.** Once the cause is fixed, there is no way to
-  carry it on from where it stopped; start a new run.
+- **After a redrive, a step's row no longer shows its earlier failure.** The
+  row is new, with its attempts counted from 1. The earlier attempts are only in
+  the run's events.
 - **The engine can't make a step's side effects safe to repeat.** It retries;
   each step has to recognise a repeat itself, with its idempotency key.
 - **A step can run for as long as it likes.** Nothing cuts it off.

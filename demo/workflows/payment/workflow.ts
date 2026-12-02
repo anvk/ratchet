@@ -24,6 +24,12 @@ export interface PaymentInput {
   overloadRisk?: boolean;
   /** How many attempts of the sanctions check time out before one gets through. */
   vendorTimeouts?: number;
+  /**
+   * How long after the payment is received the sanctions vendor stays down,
+   * timing out every call. Long enough, and the check runs out of attempts;
+   * resume the run once the time has passed and it goes through.
+   */
+  vendorDownMs?: number;
   /** Makes the first ledger write succeed but report a timeout, so it gets retried. */
   ledgerTimeout?: boolean;
 }
@@ -86,13 +92,15 @@ export default describeWorkflow<PaymentInput>({
   async run(ctx) {
     const { input } = ctx;
 
-    const payment = await ctx.step("receive-payment", (step) =>
-      receivePayment({
+    const payment = await ctx.step("receive-payment", async (step) => ({
+      ...(await receivePayment({
         paymentId: ctx.runId,
         amountCents: input.amountCents,
         simulation: simulationFor({ step, input }),
-      }),
-    );
+      })),
+      // Read inside the step, so it is saved and the same on every replay.
+      receivedAt: Date.now(),
+    }));
 
     // A check that declines the payment fails for good, which fails the run
     // right there: the steps after it are never asked for.
@@ -129,7 +137,9 @@ export default describeWorkflow<PaymentInput>({
           finalIfDeclined(
             screenSanctions({
               simulation: simulationFor({ step, input }),
-              timesOut: step.attempt <= (input.vendorTimeouts ?? 0),
+              timesOut:
+                step.attempt <= (input.vendorTimeouts ?? 0) ||
+                Date.now() < payment.receivedAt + (input.vendorDownMs ?? 0),
             }),
           ),
         // A flaky vendor gets more tries, starting half a second apart.

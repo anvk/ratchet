@@ -5,7 +5,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./constants": "./src/workflowEngine.constants.ts",
-    "./postgres": "./src/stores/postgres/index.ts"
+    "./postgres": "./src/stores/postgres/index.ts",
+    "./utils": "./src/workflowEngine.utils.ts"
   },
   "scripts": {
     "db:types": "kysely-codegen --env-file ../.env --include-pattern 'public.{workflows,workflow_runs,step_runs,events}' --out-file src/stores/postgres/db/schema.gen.ts",
