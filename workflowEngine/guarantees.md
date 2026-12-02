@@ -134,10 +134,9 @@ orchestrator, so they hold while at least one orchestrator is running.
   which finished first, and that isn't saved: the next time the workflow runs,
   with both finished, the race picks the first one listed. The run fails if
   that changes its path.
-- **A workflow's later steps aren't known until it asks for them.** A run can
-  show what it has done, not what it will do. The dashboard draws a run's steps
-  in the order it asked for them, so steps asked for together look as if they
-  ran in a row.
+- **A workflow's later steps aren't known until it asks for them.** The engine
+  can say what a run has done, not what it will do, or which step waited for
+  which. A picture of a whole workflow has to come from whoever wrote it.
 - **Every step asks the workflow's code to be run again.** A worker runs it
   once to find a step and once to see what comes next, so the work grows with
   the number of steps a run has saved. It is quick (a few milliseconds with a
