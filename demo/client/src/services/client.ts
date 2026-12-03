@@ -1,5 +1,6 @@
 import { request } from "../lib/api";
 import { Runs } from "./runs";
+import { Schedules } from "./schedules";
 import { Workflows } from "./workflows";
 
 /** Query string values. Entries that are `undefined` are left out. */
@@ -17,6 +18,7 @@ export type Params = Record<string, string | number | boolean | undefined>;
  */
 export class ApiClient {
   readonly runs = new Runs(this);
+  readonly schedules = new Schedules(this);
   readonly workflows = new Workflows(this);
 
   private readonly baseUrl: string;

@@ -437,6 +437,8 @@ await engine.schedules.create({
 
 A schedule belongs to a workflow and has a **name**, the **input** its runs start with, and a time. A workflow can have any number of them, each with its own input.
 
+The demo creates exactly this schedule when its API starts (`demo/workflows/api.ts`), so a greeting run appears on the runs page every minute. The **Schedules** panel there lists each schedule with its next and last run, and a button to pause or resume it.
+
 **It repeats, or it fires once.** A repeating schedule has a **cron expression**: the usual five fields, read in **UTC**. `0 2 * * *` is two o'clock every night, and `*/15 * * * *` is every quarter of an hour. An expression that can't be read, or that never comes round, is rejected.
 
 A one-time schedule has a moment, `at`, in place of the expression:
