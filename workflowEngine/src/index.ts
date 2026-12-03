@@ -34,7 +34,9 @@ export type {
 export { advance, locate } from "./workflowEngine.replay.ts";
 export { closeOnSignals, createWorkflowEngine, defineWorkflow } from "./workflowEngine.ts";
 export { canCancel, canRedrive } from "./workflowEngine.utils.ts";
+export { assertCronFires, nextFireAfter, parseCron, type Cron } from "./workflowEngine.cron.ts";
 export {
+  InvalidScheduleError,
   NonRetryableError,
   StepFailedError,
   UnknownWorkflowError,
