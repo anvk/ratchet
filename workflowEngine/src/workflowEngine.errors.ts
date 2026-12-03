@@ -26,7 +26,12 @@ export class StepFailedError extends Error {
   }
 }
 
-/** Thrown for a cron expression that doesn't parse, or that never fires. */
+/**
+ * Thrown by `engine.schedules` when a request can't be a schedule: a cron that
+ * doesn't parse or never fires, an `at` that is invalid or has passed, both or
+ * neither of `cron` and `at`, an empty name, an empty update, or an update that
+ * would turn a repeating schedule into a one-time one or back. Nothing changes.
+ */
 export class InvalidScheduleError extends Error {
   override name = "InvalidScheduleError";
 }
