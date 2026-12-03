@@ -26,6 +26,11 @@ export class StepFailedError extends Error {
   }
 }
 
+/** Thrown for a cron expression that doesn't parse, or that never fires. */
+export class InvalidScheduleError extends Error {
+  override name = "InvalidScheduleError";
+}
+
 /** Thrown by startRun for a name that isn't one of the engine's workflows. No run is created. */
 export class UnknownWorkflowError extends Error {
   override name = "UnknownWorkflowError";
