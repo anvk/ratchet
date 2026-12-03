@@ -1,5 +1,7 @@
 import { sql } from "kysely";
 import { db, type Tx } from "./db/index.ts";
+import { nextFireAfter } from "../../workflowEngine.cron.ts";
+import { InvalidScheduleError } from "../../workflowEngine.errors.ts";
 import { canRedrive, retryDelayMs } from "../../workflowEngine.utils.ts";
 import type { FailureReason } from "../../workflowEngine.constants.ts";
 import type {
@@ -10,6 +12,8 @@ import type {
   FinalFailure,
   RunConcurrency,
   SavedStep,
+  ScheduledRun,
+  ScheduleName,
   StepDefaults,
   WorkflowDefinition,
   WorkflowStore,
@@ -154,54 +158,77 @@ async function markOrWait({ trx, runId, key }: { trx: Tx; runId: string; key: st
  * unless it is in a concurrency group with no slot free. The workflow must
  * already be saved by syncWorkflows.
  */
-async function startRun({
-  definition,
-  input = {},
-  idempotencyKey,
-  concurrency,
-}: {
+async function startRun(request: {
   definition: WorkflowDefinition;
   input?: unknown;
   idempotencyKey?: string;
   concurrency?: RunConcurrency;
 }): Promise<string> {
-  return db.transaction().execute(async (trx) => {
-    const workflow = await trx
-      .selectFrom("workflows")
+  return db.transaction().execute((trx) => insertRun({ trx, ...request }));
+}
+
+/**
+ * The body of startRun, inside the caller's transaction, so a schedule can
+ * start its run in the same transaction that moves it to its next tick. With
+ * `schedule`, the run also records which schedule and tick started it.
+ */
+async function insertRun({
+  trx,
+  definition,
+  input = {},
+  idempotencyKey,
+  concurrency,
+  schedule,
+}: {
+  trx: Tx;
+  definition: WorkflowDefinition;
+  input?: unknown;
+  idempotencyKey?: string;
+  concurrency?: RunConcurrency;
+  schedule?: { id: string; name: string; scheduledFor: Date };
+}): Promise<string> {
+  const workflow = await trx
+    .selectFrom("workflows")
+    .select("id")
+    .where("name", "=", definition.name)
+    .where("version", "=", definition.version)
+    .executeTakeFirstOrThrow();
+
+  const run = await trx
+    .insertInto("workflow_runs")
+    .values({
+      workflow_id: workflow.id,
+      workflow_version: definition.version,
+      input: JSON.stringify(input),
+      idempotency_key: idempotencyKey ?? null,
+      concurrency_key: concurrency?.key ?? null,
+      concurrency_limit: concurrency?.limit ?? null,
+      schedule_id: schedule?.id ?? null,
+      scheduled_for: schedule?.scheduledFor ?? null,
+    })
+    // Handles two identical requests racing: the loser waits, then does nothing.
+    .onConflict((oc) => oc.column("idempotency_key").doNothing())
+    .returning("id")
+    .executeTakeFirst();
+
+  if (!run) {
+    // Only a repeated key can conflict, so idempotencyKey is always set here.
+    const existing = await trx
+      .selectFrom("workflow_runs")
       .select("id")
-      .where("name", "=", definition.name)
-      .where("version", "=", definition.version)
+      .where("idempotency_key", "=", idempotencyKey!)
       .executeTakeFirstOrThrow();
+    return existing.id;
+  }
 
-    const run = await trx
-      .insertInto("workflow_runs")
-      .values({
-        workflow_id: workflow.id,
-        workflow_version: definition.version,
-        input: JSON.stringify(input),
-        idempotency_key: idempotencyKey ?? null,
-        concurrency_key: concurrency?.key ?? null,
-        concurrency_limit: concurrency?.limit ?? null,
-      })
-      // Handles two identical requests racing: the loser waits, then does nothing.
-      .onConflict((oc) => oc.column("idempotency_key").doNothing())
-      .returning("id")
-      .executeTakeFirst();
-
-    if (!run) {
-      // Only a repeated key can conflict, so idempotencyKey is always set here.
-      const existing = await trx
-        .selectFrom("workflow_runs")
-        .select("id")
-        .where("idempotency_key", "=", idempotencyKey!)
-        .executeTakeFirstOrThrow();
-      return existing.id;
-    }
-
-    await emit({ trx, runId: run.id, type: "run_queued" });
-    await markOrWait({ trx, runId: run.id, key: concurrency?.key ?? null });
-    return run.id;
+  await emit({
+    trx,
+    runId: run.id,
+    type: "run_queued",
+    detail: schedule && { schedule: schedule.name, scheduledFor: schedule.scheduledFor },
   });
+  await markOrWait({ trx, runId: run.id, key: concurrency?.key ?? null });
+  return run.id;
 }
 
 /**
@@ -959,6 +986,298 @@ async function cancelRun({ runId }: { runId: string }): Promise<boolean> {
   });
 }
 
+/**
+ * The database's clock right now, not as of the transaction's start, which can
+ * be earlier than a row lock was won. Schedules are timed by it, never by the
+ * process's.
+ */
+async function databaseNow(trx: Tx): Promise<Date> {
+  const { rows } = await sql<{ now: Date }>`SELECT clock_timestamp() AS now`.execute(trx);
+  return rows[0].now;
+}
+
+/** Throws unless `at` is after `now`: a moment that has passed can't be scheduled. */
+function assertAfterNow({ at, now }: { at: Date; now: Date }) {
+  if (at <= now) {
+    throw new InvalidScheduleError(`A schedule's \`at\` (${at.toISOString()}) isn't in the future`);
+  }
+}
+
+/**
+ * Saves a schedule, or returns false if the workflow already has one with this
+ * name. One transaction, so the database's now, which the first tick or the
+ * check of `at` is counted from, is the same one the row is created at.
+ */
+async function createSchedule({
+  workflow,
+  name,
+  cron,
+  at,
+  input,
+}: ScheduleName & { cron?: string; at?: Date; input: unknown }): Promise<boolean> {
+  return db.transaction().execute(async (trx) => {
+    const now = await databaseNow(trx);
+    if (at !== undefined) assertAfterNow({ at, now });
+    const created = await trx
+      .insertInto("schedules")
+      .values({
+        workflow,
+        name,
+        cron: cron ?? null,
+        input: JSON.stringify(input),
+        next_fire_at: cron !== undefined ? nextFireAfter({ cron, after: now }) : at!,
+      })
+      .onConflict((oc) => oc.columns(["workflow", "name"]).doNothing())
+      .returning("id")
+      .executeTakeFirst();
+    return created !== undefined;
+  });
+}
+
+/**
+ * Changes a schedule, or returns false if it doesn't exist or is a one-time
+ * schedule that has fired. Locks the schedule's row first, so an edit and a
+ * firing take turns, and the cron it compares with is the one that is saved.
+ * It locks only the schedule's row, nothing else.
+ */
+async function updateSchedule({
+  workflow,
+  name,
+  cron,
+  at,
+  input,
+}: ScheduleName & { cron?: string; at?: Date; input?: unknown }): Promise<boolean> {
+  return db.transaction().execute(async (trx) => {
+    const row = await trx
+      .selectFrom("schedules")
+      .select(["id", "cron", "next_fire_at"])
+      .where("workflow", "=", workflow)
+      .where("name", "=", name)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!row) return false;
+
+    if (cron !== undefined && row.cron === null) {
+      throw new InvalidScheduleError(
+        `Schedule ${workflow}/${name} fires once, so it has no cron to change`,
+      );
+    }
+    if (at !== undefined && row.cron !== null) {
+      throw new InvalidScheduleError(
+        `Schedule ${workflow}/${name} repeats, so it has no \`at\` to change`,
+      );
+    }
+    if (at !== undefined && row.next_fire_at === null) return false;
+
+    const now = await databaseNow(trx);
+    if (at !== undefined) assertAfterNow({ at, now });
+    const changes = {
+      ...(cron !== undefined && cron !== row.cron
+        ? { cron, next_fire_at: nextFireAfter({ cron, after: now }) }
+        : {}),
+      ...(at !== undefined ? { next_fire_at: at } : {}),
+      ...(input !== undefined ? { input: JSON.stringify(input) } : {}),
+    };
+    // Giving the cron it already has changes nothing, and an UPDATE needs something to set.
+    if (Object.keys(changes).length > 0) {
+      await trx.updateTable("schedules").set(changes).where("id", "=", row.id).execute();
+    }
+    return true;
+  });
+}
+
+/**
+ * Removes a schedule, or returns false if it doesn't exist. Only the
+ * schedule's row changes: its runs stay and keep its id as their schedule_id.
+ */
+async function deleteSchedule({ workflow, name }: ScheduleName): Promise<boolean> {
+  const deleted = await db
+    .deleteFrom("schedules")
+    .where("workflow", "=", workflow)
+    .where("name", "=", name)
+    .returning("id")
+    .executeTakeFirst();
+  return deleted !== undefined;
+}
+
+/**
+ * Pauses or resumes a schedule, or returns false if it doesn't exist or is
+ * already in that state. Pausing is one statement. Resuming locks the row, then
+ * clears paused_at and, for a repeating schedule, moves next_fire_at to the
+ * first tick after now, so the ticks skipped while paused start no runs. A
+ * one-time schedule keeps its moment.
+ */
+async function setSchedulePaused({
+  workflow,
+  name,
+  paused,
+}: ScheduleName & { paused: boolean }): Promise<boolean> {
+  if (paused) {
+    const updated = await db
+      .updateTable("schedules")
+      .set({ paused_at: sql<Date>`now()` })
+      .where("workflow", "=", workflow)
+      .where("name", "=", name)
+      .where("paused_at", "is", null)
+      .returning("id")
+      .executeTakeFirst();
+    return updated !== undefined;
+  }
+  return db.transaction().execute(async (trx) => {
+    const row = await trx
+      .selectFrom("schedules")
+      .select(["id", "cron", "paused_at"])
+      .where("workflow", "=", workflow)
+      .where("name", "=", name)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!row || row.paused_at === null) return false;
+
+    await trx
+      .updateTable("schedules")
+      .set({
+        paused_at: null,
+        ...(row.cron !== null
+          ? { next_fire_at: nextFireAfter({ cron: row.cron, after: await databaseNow(trx) }) }
+          : {}),
+      })
+      .where("id", "=", row.id)
+      .execute();
+    return true;
+  });
+}
+
+/** The most due schedules one fireDueSchedules call handles, so one call can't run for ever. */
+const MAX_FIRES_PER_CALL = 100;
+
+/**
+ * The oldest run this schedule started that hasn't finished, if there is one.
+ * A finished run that was redriven is unfinished again.
+ */
+function unfinishedRunOf({ trx, scheduleId }: { trx: Tx; scheduleId: string }) {
+  return trx
+    .selectFrom("workflow_runs")
+    .select("id")
+    .where("schedule_id", "=", scheduleId)
+    .where("finished_at", "is", null)
+    .orderBy("created_at")
+    .orderBy("id")
+    .limit(1)
+    .executeTakeFirst();
+}
+
+/**
+ * Starts a run for each due, unpaused schedule of the given workflows and moves
+ * it to its next tick, and returns how many runs it started. A schedule of any
+ * other workflow is not looked at.
+ *
+ * Each firing is one transaction: lock the due schedule's row, start the run,
+ * and move next_fire_at forward (to null for a one-time schedule, which has no
+ * more ticks). They commit together, so a schedule is never left due after its
+ * run started, or advanced without its run. `scheduledRunFor` supplies the
+ * run's workflow and concurrency group from the row's input.
+ *
+ * A tick that finds a run the schedule started still unfinished starts no run.
+ * It writes a schedule_tick_skipped event on that run, which is the one thing
+ * the skipped tick has to do with, and the schedule still moves forward. The
+ * check takes no lock on the run: the schedule's row lock means no other firing
+ * can be starting one, and a run that finishes a moment later only means a
+ * tick was skipped that needn't have been.
+ *
+ * The lock is FOR UPDATE SKIP LOCKED, like claimStep's: an orchestrator that
+ * finds the row locked by another doesn't wait for it, it moves on, and by the
+ * time it looks again the row is no longer due. So a tick starts one run however
+ * many orchestrators run, and an edit holding the row makes a firing skip it
+ * rather than wait. If that were ever wrong, the second insert would break the
+ * unique (schedule_id, scheduled_for) on workflow_runs and fail loudly; nothing
+ * here catches it.
+ *
+ * A schedule far behind (no orchestrator was running) fires once, for its old
+ * tick, and resumes from the first tick after now: no backlog of runs. "Now" is
+ * the database's, read in the same statement that finds the due row.
+ *
+ * The schedule's row lock is the outermost: it is taken before the group's
+ * lock that starting a run takes. The skipped tick's event takes only the
+ * key-share lock every event takes on its run. Nothing holding a run's or a
+ * group's lock ever asks for a schedule's row.
+ */
+async function fireDueSchedules({
+  workflows,
+  scheduledRunFor,
+}: {
+  workflows: WorkflowDefinition[];
+  scheduledRunFor: (schedule: ScheduleName & { input: unknown }) => ScheduledRun;
+}): Promise<number> {
+  if (workflows.length === 0) return 0;
+  const names = workflows.map((workflow) => workflow.name);
+
+  let started = 0;
+  for (let i = 0; i < MAX_FIRES_PER_CALL; i++) {
+    const fired = await db.transaction().execute(async (trx) => {
+      const due = await trx
+        .selectFrom("schedules")
+        .select([
+          "id",
+          "workflow",
+          "name",
+          "cron",
+          "input",
+          "next_fire_at",
+          sql<Date>`now()`.as("now"),
+        ])
+        .where("workflow", "in", names)
+        .where("paused_at", "is", null)
+        .where("next_fire_at", "<=", sql<Date>`now()`)
+        .orderBy("next_fire_at")
+        .orderBy("id")
+        .limit(1)
+        .forUpdate()
+        .skipLocked()
+        .executeTakeFirst();
+      if (!due) return null;
+
+      // Due rows have a next_fire_at: the query above compares it.
+      const scheduledFor = due.next_fire_at!;
+      const unfinished = await unfinishedRunOf({ trx, scheduleId: due.id });
+      if (unfinished) {
+        await emit({
+          trx,
+          runId: unfinished.id,
+          type: "schedule_tick_skipped",
+          detail: { schedule: due.name, scheduledFor },
+        });
+      } else {
+        const { definition, concurrency } = scheduledRunFor({
+          workflow: due.workflow,
+          name: due.name,
+          input: due.input,
+        });
+        await insertRun({
+          trx,
+          definition,
+          input: due.input,
+          concurrency,
+          schedule: { id: due.id, name: due.name, scheduledFor },
+        });
+      }
+
+      const after = new Date(Math.max(scheduledFor.getTime(), due.now.getTime()));
+      await trx
+        .updateTable("schedules")
+        .set({
+          next_fire_at: due.cron === null ? null : nextFireAfter({ cron: due.cron, after }),
+          ...(unfinished ? {} : { last_fired_at: due.now }),
+        })
+        .where("id", "=", due.id)
+        .execute();
+      return unfinished ? "skipped" : "started";
+    });
+    if (!fired) break;
+    if (fired === "started") started++;
+  }
+  return started;
+}
+
 export function createPostgresStore(): WorkflowStore {
   return {
     syncWorkflows,
@@ -971,6 +1290,11 @@ export function createPostgresStore(): WorkflowStore {
     sweepExpiredLeases,
     redriveRun,
     cancelRun,
+    createSchedule,
+    updateSchedule,
+    deleteSchedule,
+    setSchedulePaused,
+    fireDueSchedules,
     close: () => db.destroy(),
   };
 }

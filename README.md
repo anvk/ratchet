@@ -196,9 +196,10 @@ await engine.close();
 ```
 
 **One orchestrator**, which must be running: it is the only process that
-recovers lost steps. It gives a step to another worker when its worker stops
-sending heartbeats, for example because it crashed, and fails a step that has
-lost its worker on every attempt it had.
+recovers lost steps and starts scheduled runs. It gives a step to another
+worker when its worker stops sending heartbeats, for example because it
+crashed, and fails a step that has lost its worker on every attempt it had. It
+starts runs too, so it calls `sync()` first.
 
 ```ts
 // orchestrator.ts
@@ -206,11 +207,12 @@ import { closeOnSignals } from "@ratchet/engine";
 import { engine } from "./engine.ts";
 
 closeOnSignals(engine);
+await engine.sync();
 await engine.runOrchestrator();
 await engine.close();
 ```
 
-Workers and the orchestrator don't call `sync()`.
+Workers don't call `sync()`.
 
 ### Running in containers
 
@@ -236,6 +238,7 @@ dashboard on top.
 | Table           | Holds                                                                   |
 | --------------- | ----------------------------------------------------------------------- |
 | `workflows`     | One row per version of a workflow, with its `version`                   |
+| `schedules`     | One row per schedule: a workflow to start by the clock                  |
 | `workflow_runs` | One row each time a workflow is started, with the version it started on |
 | `step_runs`     | Each step a run has asked for, and how it went; workers claim from here |
 | `events`        | Append-only history of every state change                               |

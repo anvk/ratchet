@@ -3,6 +3,7 @@
 --
 -- What is saved:
 --   workflows                         what can be run
+--   schedules                         what is started by the clock
 --   workflow_runs, step_runs, events  what has been run, and what happened
 
 CREATE TYPE workflow_run_status AS ENUM (
@@ -45,6 +46,33 @@ CREATE TABLE workflows (
   UNIQUE (name, version)
 );
 
+-- One row per schedule: a workflow to start, when, and with what. Created and
+-- changed through the engine; the orchestrator fires a schedule when
+-- next_fire_at has passed and it isn't paused.
+CREATE TABLE schedules (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  workflow      text NOT NULL,            -- the workflow's name
+  name          text NOT NULL,
+  -- Null for a schedule that fires once, at next_fire_at.
+  cron          text,
+  -- What each of its runs starts with.
+  input         jsonb NOT NULL DEFAULT '{}',
+  -- Set while the schedule is paused. A paused schedule skips its ticks.
+  paused_at     timestamptz,
+  -- Null once a one-time schedule has fired: it has nothing more to fire.
+  next_fire_at  timestamptz,
+  -- When it last started a run. A tick skipped because its last run was still
+  -- going leaves this alone, and is recorded as an event on that run.
+  last_fired_at timestamptz,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  -- A repeating schedule always has a next tick.
+  CHECK (cron IS NULL OR next_fire_at IS NOT NULL),
+  UNIQUE (workflow, name)
+);
+
+-- Lets the orchestrator find due schedules without reading them all.
+CREATE INDEX schedules_due_idx ON schedules (next_fire_at) WHERE paused_at IS NULL;
+
 CREATE TABLE workflow_runs (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   workflow_id uuid NOT NULL REFERENCES workflows (id),
@@ -76,8 +104,17 @@ CREATE TABLE workflow_runs (
   -- When a run in a group was given a slot. Null while it waits for one, and
   -- for a run in no group. A slot is held from here until finished_at.
   admitted_at timestamptz,
+  -- Set for a run a schedule started: the schedule's id, and the tick it was
+  -- for. Not a foreign key, so that deleting a schedule touches only the
+  -- schedule's row and never locks or updates its runs.
+  schedule_id   uuid,
+  scheduled_for timestamptz,
   CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
-  CHECK ((concurrency_key IS NULL) = (concurrency_limit IS NULL))
+  CHECK ((concurrency_key IS NULL) = (concurrency_limit IS NULL)),
+  CHECK ((schedule_id IS NULL) = (scheduled_for IS NULL)),
+  -- A schedule starts at most one run per tick. The schedule's row lock is
+  -- what keeps to that; this makes a mistake in it fail instead of run twice.
+  UNIQUE (schedule_id, scheduled_for)
 );
 
 -- Keyset pagination for the runs list, with and without a status filter.
@@ -87,6 +124,10 @@ CREATE INDEX workflow_runs_status_list_idx ON workflow_runs (status, created_at 
 -- Counts a group's slots and finds its oldest waiting run, among unfinished runs only.
 CREATE INDEX workflow_runs_group_idx ON workflow_runs (concurrency_key, created_at, id)
   WHERE concurrency_key IS NOT NULL AND finished_at IS NULL;
+
+-- Finds a schedule's unfinished run, which makes its next tick start nothing.
+CREATE INDEX workflow_runs_schedule_open_idx ON workflow_runs (schedule_id, created_at, id)
+  WHERE schedule_id IS NOT NULL AND finished_at IS NULL;
 
 -- Lets a worker find a run whose code is waiting to be run.
 CREATE INDEX workflow_runs_advance_idx ON workflow_runs (advance_at)

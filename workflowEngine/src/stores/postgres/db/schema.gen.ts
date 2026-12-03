@@ -42,6 +42,18 @@ export interface Events {
   worker_id: string | null;
 }
 
+export interface Schedules {
+  created_at: Generated<Timestamp>;
+  cron: string | null;
+  id: Generated<string>;
+  input: Generated<Json>;
+  last_fired_at: Timestamp | null;
+  name: string;
+  next_fire_at: Timestamp | null;
+  paused_at: Timestamp | null;
+  workflow: string;
+}
+
 export interface StepRuns {
   attempt: Generated<number>;
   backoff_ms: number | null;
@@ -76,6 +88,8 @@ export interface WorkflowRuns {
   idempotency_key: string | null;
   input: Generated<Json>;
   output: Json | null;
+  schedule_id: string | null;
+  scheduled_for: Timestamp | null;
   started_at: Timestamp | null;
   status: Generated<WorkflowRunStatus>;
   workflow_id: string;
@@ -91,6 +105,7 @@ export interface Workflows {
 
 export interface DB {
   events: Events;
+  schedules: Schedules;
   step_runs: StepRuns;
   workflow_runs: WorkflowRuns;
   workflows: Workflows;

@@ -98,18 +98,19 @@ Replay never runs a step. It only finds out what the function wants next. The st
 
 ## 4. The tables
 
-The schema (`workflowEngine/src/stores/postgres/schema.sql`) has four tables:
+The schema (`workflowEngine/src/stores/postgres/schema.sql`) has five tables:
 
 | Table           | Holds                                                                              |
 | --------------- | ---------------------------------------------------------------------------------- |
 | `workflows`     | One row per version of a workflow: its name and `version`                          |
+| `schedules`     | One row per schedule: a workflow to start by the clock (section 14)                |
 | `workflow_runs` | One row each time someone starts a workflow                                        |
 | `step_runs`     | One row per step a run has asked for: **this is the to-do list workers pick from** |
 | `events`        | A diary of everything that happened, never edited                                  |
 
 A workflow's steps aren't saved anywhere ahead of time, because they aren't known ahead of time: they are whatever the function asks for. A `step_runs` row appears at the moment a run asks for that step.
 
-On startup, the API calls `engine.sync()`, which saves each workflow's name and `version`. A run belongs to the version it started on, and only workers with that same version work on it. The engine can't see inside your function, so `version` is how you tell it the code changed: bump it when you rename, remove or reorder steps, and old runs stay with workers that still have the old code.
+On startup, the API and the orchestrator call `engine.sync()`, which saves each workflow's name and `version`. They are the two processes that start runs. A run belongs to the version it started on, and only workers with that same version work on it. The engine can't see inside your function, so `version` is how you tell it the code changed: bump it when you rename, remove or reorder steps, and old runs stay with workers that still have the old code.
 
 ---
 
@@ -199,7 +200,7 @@ await ctx.step("score-risk", () => scoreRisk(...), { leaseMs: 10_000 });
 
 ## 9. The orchestrator: when a worker goes silent
 
-The orchestrator (`demo/workflows/orchestrator.ts`) is a separate process running a loop. Every second (`sweepIntervalMs`) it **sweeps**: it looks for `running` steps whose lease has expired, makes each one **`ready`** again, clears its worker, and writes a `step_lease_expired` event. The next worker that asks claims it as **attempt 2**.
+The orchestrator (`demo/workflows/orchestrator.ts`) is a separate process running a loop. It has two jobs. This section is about the first; the second, starting runs by the clock, is section 14. Every second (`sweepIntervalMs`) it **sweeps**: it looks for `running` steps whose lease has expired, makes each one **`ready`** again, clears its worker, and writes a `step_lease_expired` event. The next worker that asks claims it as **attempt 2**.
 
 **A worker crashes:**
 
@@ -227,7 +228,7 @@ Why refused? Saving a result uses the same ownership check as a heartbeat: the s
 
 That's why `score-risk` sets `leaseMs: 10_000`: a normal risk check blocks for 3 to 4.5 seconds, so 10 seconds leaves room for that while still recovering a stuck one quickly.
 
-**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 15).
+**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 16).
 
 The orchestrator never runs your code. It only moves steps back to `ready`.
 
@@ -421,7 +422,118 @@ This is the same thing that happens to unfinished steps when a function ends by 
 
 ---
 
-## 14. Claim order: which step a worker picks next
+## 14. Schedules: starting runs by the clock
+
+A run can start because something calls `startRun`, or because the clock says it's time. For the second you create a **schedule**:
+
+```ts
+await engine.schedules.create({
+  workflow: "greeting",
+  name: "every-minute",
+  cron: "* * * * *",
+  input: { name: "the scheduler" },
+});
+```
+
+A schedule belongs to a workflow and has a **name**, the **input** its runs start with, and a time. A workflow can have any number of them, each with its own input.
+
+**It repeats, or it fires once.** A repeating schedule has a **cron expression**: the usual five fields, read in **UTC**. `0 2 * * *` is two o'clock every night, and `*/15 * * * *` is every quarter of an hour. An expression that can't be read, or that never comes round, is rejected.
+
+A one-time schedule has a moment, `at`, in place of the expression:
+
+```ts
+await engine.schedules.create({
+  workflow: "greeting",
+  name: "launch-day",
+  at: new Date("2027-03-01T09:00:00Z"),
+  input: { name: "everyone" },
+});
+```
+
+It starts one run at that moment, and its row stays afterwards with nothing left to fire. A moment that has already passed is rejected. A schedule can't change from one kind to the other.
+
+**A schedule is a row, not part of the workflow.** When a workflow runs, and with what input, changes while everything is running, so a schedule lives only in the `schedules` table and is created and changed through the engine:
+
+| Call                      | What it does                                          | Returns `false` when                                            |
+| ------------------------- | ----------------------------------------------------- | --------------------------------------------------------------- |
+| `engine.schedules.create` | Saves a schedule, due at its next tick or at its `at` | the workflow already has a schedule with that name              |
+| `engine.schedules.update` | Changes the cron, the `at` or the input               | there's no such schedule, or it's a one-time one that has fired |
+| `engine.schedules.pause`  | Stops it firing                                       | there's no such schedule, or it's already paused                |
+| `engine.schedules.resume` | Lets it fire again                                    | there's no such schedule, or it isn't paused                    |
+| `engine.schedules.delete` | Removes it. The runs it started stay, and keep its id | there's no such schedule                                        |
+
+`false` means the call didn't apply and nothing changed, as with `cancelRun` (section 13). A request that could never be right throws instead: a workflow the engine doesn't have, a cron that can't be read, both a `cron` and an `at`.
+
+Because it's a row, a schedule survives restarts and `engine.sync()`, which only saves each workflow's name and version (section 4). It also means a new database has no schedules until something creates them. Creating the same schedule at every startup is safe: the second time, the name is taken and the call returns `false`.
+
+A schedule belongs to a workflow by name, not to one version of it. Its runs start on whichever version the orchestrator that fires it has.
+
+**Changing one.** A new cron takes effect from now: the next run is at the new expression's first tick after the change. Changing only the input leaves the next tick where it was, and the next run starts with the new input.
+
+**Pausing.** A paused schedule starts nothing. When a repeating schedule is resumed, it carries on from the first tick after that moment, and the ticks that passed while it was paused start no runs: pausing it meant those runs weren't wanted. A one-time schedule has only one tick, so if its moment passed while it was paused, it fires when it's resumed.
+
+**Who starts the run?** The orchestrator (section 9). Each row holds the time it's next due, `next_fire_at`. On each of its rounds, a second apart, the orchestrator looks for rows that are due and not paused, among the schedules of the workflows it has, and starts a run for each. A schedule of a workflow it doesn't have is left alone: it may belong to another engine using the same database.
+
+**The hard part is two orchestrators.** Running more than one is allowed, and it's what happens for a moment in every deploy. If each one looks at the clock, sees that it's two o'clock and starts the nightly run, the workflow runs twice:
+
+```
+orchestrator-1: is "nightly" due? yes → start a run
+orchestrator-2: is "nightly" due? yes → start a run      ← a second run for the same night
+```
+
+This is the claiming problem from section 7 again, with a schedule in place of a step, and the same trick settles it. Firing a schedule is **one transaction**:
+
+```sql
+SELECT ... FROM schedules
+WHERE next_fire_at <= now() AND paused_at IS NULL
+ORDER BY next_fire_at
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+```
+
+1. lock a due schedule's row, skipping any row that's locked;
+2. insert the run with the row's input, exactly as `startRun` would (section 5);
+3. move the row's `next_fire_at` on to the schedule's next tick, or clear it for a one-time schedule.
+
+```
+orchestrator-1: locks "nightly". Starts the run. Sets next_fire_at to tomorrow. Commits.
+orchestrator-2: "nightly" is locked → skips it. Looks again a second later: it isn't due any more.
+```
+
+Because the run and the new `next_fire_at` are saved together, there's no moment at which the run exists but the schedule still looks due, or the schedule has moved on but the run was never created.
+
+An update or a resume locks the same row, so an edit and a firing take turns: the firing skips a row that's being edited and finds it again on its next round.
+
+**The store asks the engine about the run.** A schedule's input is only known once its row is read, and the store has rows but not your code. So the engine hands `fireDueSchedules` a function, `scheduledRunFor`: given a due schedule's workflow and input, it returns the workflow's definition and the concurrency group that input falls in (section 12). If your `key` function throws for a schedule's input, that round of firing fails with the error, and fails again every round until the schedule's input is fixed or the schedule is deleted. Schedules are fired in the order they came due, so the ones due after it wait as well.
+
+**A second line that fails out loud.** Every run a schedule starts records which schedule it was and which tick it was for (`schedule_id` and `scheduled_for`), and the database refuses two runs with the same pair. The lock is what keeps a schedule from firing twice. The rule in the database is there so that a mistake in the locking shows up as an error instead of as a workflow that quietly ran twice. It's also why schedules don't use a run idempotency key (section 16): a repeated key returns the first run without complaint, which would hide exactly this mistake.
+
+`schedule_id` is a plain id, not a foreign key. With a foreign key, deleting a schedule would have to update every run it ever started, and so lock them. Without one, every schedule operation touches the schedule's row and nothing else.
+
+**Missed ticks start one run.** If no orchestrator was running for three hours, an every-minute schedule has missed 180 ticks. Starting 180 runs at once would help nobody. The first orchestrator back starts **one** run, for the oldest tick that was missed, and sets `next_fire_at` to the first tick after now. A one-time schedule whose moment was missed this way fires when an orchestrator is back. This is different from pausing, which starts no run for the ticks it skipped: nobody chose for the orchestrator to be down.
+
+**A scheduled run is an ordinary run.** It's created by the same code as any other, so it waits its turn in a concurrency group (section 12), can be cancelled (section 13) and writes the same events. The differences are the two columns above, its `run_queued` event, which names the schedule, and what happens at the schedule's next tick.
+
+**When a run outlasts the gap between ticks.** A schedule never has two of its runs going at once. A tick that finds the last one unfinished **starts nothing**, and isn't made up later:
+
+```
+09:00  tick → run A starts
+09:05  tick → A is still going → skipped
+09:12         A finishes
+09:15  tick → run B starts
+```
+
+The check is one more step in the firing transaction: is there a run with this schedule's `schedule_id` and no `finished_at`? Only the schedule's own runs count, and a run counts until it has succeeded, failed or been cancelled, so one waiting in a concurrency group (section 12) or redriven (section 11) counts too.
+
+A skipped tick has no run of its own to write an event on, so the event goes on the run that was in the way: run A gets a **`schedule_tick_skipped`** event naming the schedule and the tick.
+
+**Where the lock fits.** When a schedule fires, its row is locked before anything else, and the run is then started under it in the usual way (section 12). Nothing that holds a run or a group ever needs a schedule, so firing a schedule can't deadlock with them.
+
+---
+
+---
+
+## 15. Claim order: which step a worker picks next
 
 When several steps are ready, which one does a worker take? That's the `claimOrder` setting (`demo/workflows/engine.ts`):
 
@@ -433,7 +545,7 @@ Every step is still saved separately in all three modes. `sticky` is only a pref
 
 ---
 
-## 15. Idempotency keys: protecting against duplicates
+## 16. Idempotency keys: protecting against duplicates
 
 Leases and retries both mean a step can run **more than once**: in the freeze example, worker-3 really did compute the risk score, and its work was thrown away. If a step does something with side effects and then fails, or its worker crashes before saving, the next attempt does it again. So steps run **at least once**, and any step with side effects must be safe to repeat.
 
@@ -459,7 +571,7 @@ The run would even show **Passed**. Nothing would look wrong.
 
 ---
 
-## 16. Shutting down gracefully
+## 17. Shutting down gracefully
 
 When you press Ctrl+C on a worker (`closeOnSignals`):
 
@@ -469,7 +581,7 @@ When you press Ctrl+C on a worker (`closeOnSignals`):
 
 ---
 
-## 17. The store interface: why Postgres is swappable
+## 18. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -479,17 +591,21 @@ interface WorkflowStore {
   advanceRun(...)     claimStep(...)
   completeStep(...)   failStep(...)
   extendLease(...)    sweepExpiredLeases()
-  redriveRun(...)     close()
+  redriveRun(...)     cancelRun(...)
+  createSchedule(...) updateSchedule(...)
+  deleteSchedule(...) setSchedulePaused(...)
+  fireDueSchedules(...)
+  close()
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same eleven methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same sixteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
 ---
 
-## 18. The whole picture
+## 19. The whole picture
 
 ```
  Dashboard ──HTTP──▶ API ──startRun──▶ ┌──────────── Postgres ────────────┐
@@ -498,12 +614,13 @@ The store has rows but not your code, so the methods that advance a run are hand
                                           ▲   advance / claim / heartbeat / complete / fail
                                ┌──────────┼──────────┬─────────────┐
                            worker-1   worker-2   worker-3    orchestrator
-                                                             (sweeps expired leases)
+                                                             (sweeps expired leases,
+                                                              fires due schedules)
 ```
 
 1. The **API** starts runs (through the engine) and reads tables for the dashboard.
 2. **Workers** run your code: the workflow function, to find out what it asks for next, and the steps it asks for.
-3. The **orchestrator** gives a step back when its worker goes silent.
+3. The **orchestrator** gives a step back when its worker goes silent, and starts the runs that schedules call for.
 4. **Postgres** holds everything, so any process can die and restart without losing saved progress.
 
 ---

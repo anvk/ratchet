@@ -3,12 +3,14 @@ import type {
   AdvanceRun,
   Registry,
   RunConcurrency,
+  ScheduledRun,
   WorkflowDefinition,
   WorkflowEngine,
   WorkflowEngineSettingsInput,
   WorkflowStore,
 } from "./workflowEngine.types.ts";
-import { UnknownWorkflowError } from "./workflowEngine.errors.ts";
+import { assertCronFires } from "./workflowEngine.cron.ts";
+import { InvalidScheduleError, UnknownWorkflowError } from "./workflowEngine.errors.ts";
 import { advance } from "./workflowEngine.replay.ts";
 import { assertUnique } from "./workflowEngine.utils.ts";
 import { runOrchestrator } from "./workflowEngine.orchestrator.ts";
@@ -118,9 +120,77 @@ export function createWorkflowEngine({
     clearTimeout(timer);
   }
 
+  /** Throws UnknownWorkflowError, or InvalidScheduleError for an empty name, so nothing reaches the store. */
+  function assertScheduleTarget({ workflow, name }: { workflow: string; name: string }) {
+    if (!registry.has(workflow)) throw new UnknownWorkflowError(workflow);
+    if (typeof name !== "string" || name.trim() === "") {
+      throw new InvalidScheduleError("A schedule needs a name");
+    }
+  }
+
+  /** Throws unless `at` is a valid date. Whether it is in the future is for the store, which has the database's clock. */
+  function assertValidAt(at: Date) {
+    if (Number.isNaN(at.getTime())) {
+      throw new InvalidScheduleError("A schedule's `at` isn't a valid date");
+    }
+  }
+
+  const schedules: WorkflowEngine["schedules"] = {
+    async create({ workflow, name, cron, at, input }) {
+      assertScheduleTarget({ workflow, name });
+      if ((cron === undefined) === (at === undefined)) {
+        throw new InvalidScheduleError("A schedule needs exactly one of `cron` and `at`");
+      }
+      if (cron !== undefined) assertCronFires(cron);
+      if (at !== undefined) assertValidAt(at);
+      return store.createSchedule({ workflow, name, cron, at, input: input ?? {} });
+    },
+    async update({ workflow, name, cron, at, input }) {
+      assertScheduleTarget({ workflow, name });
+      if (cron === undefined && at === undefined && input === undefined) {
+        throw new InvalidScheduleError("An update needs at least one of `cron`, `at` and `input`");
+      }
+      if (cron !== undefined && at !== undefined) {
+        throw new InvalidScheduleError("A schedule has either `cron` or `at`, not both");
+      }
+      if (cron !== undefined) assertCronFires(cron);
+      if (at !== undefined) assertValidAt(at);
+      return store.updateSchedule({ workflow, name, cron, at, input });
+    },
+    async delete({ workflow, name }) {
+      assertScheduleTarget({ workflow, name });
+      return store.deleteSchedule({ workflow, name });
+    },
+    async pause({ workflow, name }) {
+      assertScheduleTarget({ workflow, name });
+      return store.setSchedulePaused({ workflow, name, paused: true });
+    },
+    async resume({ workflow, name }) {
+      assertScheduleTarget({ workflow, name });
+      return store.setSchedulePaused({ workflow, name, paused: false });
+    },
+  };
+
+  /**
+   * What a due schedule's run needs: its workflow, and the concurrency group
+   * its input falls in. The store only asks about schedules of workflows in
+   * the registry.
+   */
+  function scheduledRunFor({
+    workflow,
+    input,
+  }: {
+    workflow: string;
+    input: unknown;
+  }): ScheduledRun {
+    const definition = registry.get(workflow)!;
+    return { definition, concurrency: concurrencyFor({ definition, input }) };
+  }
+
   return {
     registry,
     settings,
+    schedules,
     sync: () => store.syncWorkflows(workflows),
     startRun({ workflow, input, idempotencyKey }) {
       const definition = registry.get(workflow);
@@ -146,7 +216,10 @@ export function createWorkflowEngine({
           workerId,
         }),
       ),
-    runOrchestrator: () => track(runOrchestrator({ store, settings, stopSignal: stop.signal })),
+    runOrchestrator: () =>
+      track(
+        runOrchestrator({ store, settings, stopSignal: stop.signal, workflows, scheduledRunFor }),
+      ),
     async close({ force = false } = {}) {
       stop.abort();
       if (!force) await waitForLoops();

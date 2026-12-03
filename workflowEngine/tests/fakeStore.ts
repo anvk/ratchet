@@ -28,6 +28,8 @@ export function fakeStore({
     heartbeats: 0,
     /** What the store answers to that. Set it to false to take the step away. */
     owned: true,
+    /** How many schedule methods the engine called on the store. */
+    scheduleCalls: 0,
     /** The output of each completeStep call, in order. */
     outputs: [] as unknown[],
     /** The error and final of each failStep call, in order. */
@@ -69,6 +71,23 @@ export function fakeStore({
     sweepExpiredLeases: async () => 0,
     redriveRun: async () => false,
     cancelRun: async () => false,
+    createSchedule: async () => {
+      calls.scheduleCalls++;
+      return true;
+    },
+    updateSchedule: async () => {
+      calls.scheduleCalls++;
+      return true;
+    },
+    deleteSchedule: async () => {
+      calls.scheduleCalls++;
+      return true;
+    },
+    setSchedulePaused: async () => {
+      calls.scheduleCalls++;
+      return true;
+    },
+    fireDueSchedules: async () => 0,
     close: async () => {
       calls.closed++;
     },
