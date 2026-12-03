@@ -5,8 +5,9 @@ What the engine promises. Each guarantee is backed by a test in
 
 A workflow is code: a function that asks for steps and returns the run's
 output. Workers run that code: the workflow's, to see what it asks for next,
-and the steps'. The guarantees about recovering lost steps are kept by the
-orchestrator, so they hold while at least one orchestrator is running.
+and the steps'. The guarantees about recovering lost steps and about schedules
+are kept by the orchestrator, so they hold while at least one orchestrator is
+running.
 
 ## Workflows as code
 
@@ -168,6 +169,48 @@ once.
   `limit` applies to runs started afterwards, and makes no new version.
 - **A key function that throws starts no run.** `startRun` throws its error.
 
+## Schedules
+
+- **Schedules are created and changed through the engine, and survive restarts
+  and `sync()`.** `engine.schedules` creates, updates, pauses, resumes and
+  deletes them. Each is a row in the database, not part of a workflow's
+  definition or version, so syncing or restarting never changes one.
+- **A schedule starts one run per tick, however many orchestrators are
+  running.** An orchestrator locks the due schedule's row (skipping rows another
+  has locked, such as one being edited), and the run and the move to the next
+  tick commit together. A unique constraint on the schedule and tick backs it:
+  if the lock were ever wrong, the second run would fail to insert rather than
+  run twice.
+- **A schedule fires once or repeats, never both.** A schedule with an `at`
+  starts one run at that moment and then has no next tick; it never fires
+  again. One with a `cron` repeats. An `at` in the past is rejected.
+- **A schedule never has two of its runs going at once.** A tick that comes
+  due while a run the schedule started hasn't finished starts nothing, and
+  isn't made up later; the schedule waits for its next tick. That run gets a
+  `schedule_tick_skipped` event naming the schedule and the tick, so its
+  history shows every tick it held back. Only the schedule's own runs count,
+  and a run counts until it has succeeded, failed or been cancelled, so one
+  waiting in a concurrency group counts, and so does one that was redriven.
+- **A paused schedule skips its ticks.** It starts nothing while paused, and
+  resuming continues from the next tick after now, with no run for the ticks it
+  skipped. A one-time schedule has no other tick to skip to, so one paused
+  through its moment fires when it is resumed.
+- **A change to a schedule's cron takes effect from now.** The next tick is the
+  first one after the change; changing only the input keeps the next tick.
+- **Ticks missed while no orchestrator was running start one run,** for the
+  oldest missed tick, not one each. The schedule then resumes from now. A
+  one-time schedule missed this way fires once when an orchestrator returns.
+- **An orchestrator only fires schedules of its own workflows.** A schedule of
+  a workflow it doesn't have is left alone, without an error.
+- **A scheduled run is an ordinary run.** It goes through the same code as
+  `startRun`, so concurrency groups, cancelling, redriving and events apply to
+  it, and it records the version of the workflow its orchestrator had. The one
+  difference is that it holds back its schedule's next tick until it finishes.
+- **A request that can't be a schedule is refused,** with an
+  `InvalidScheduleError`, and nothing changes: a cron that can't be read or
+  never fires, both or neither of `cron` and `at`, an empty name, or a change
+  from one kind of schedule to the other.
+
 ## Limitations
 
 - **Lost steps wait for an orchestrator.** With none running, a step whose
@@ -180,6 +223,16 @@ once.
 - **A run that never finishes keeps its group's slot.** The runs waiting behind
   it wait for as long as it takes. Every step has a time limit, but a run as a
   whole has none.
+- **A new database has no schedules.** They live only in the database, so
+  something has to create them.
+- **Schedule times are UTC and to the minute,** and a run starts up to
+  `sweepIntervalMs` after its minute. A one-time schedule's `at` is used as
+  given.
+- **A schedule can't be told to let its runs overlap.** For runs that may
+  overlap, create a second schedule or start them with `startRun`.
+- **A schedule whose input makes the workflow's concurrency `key` throw stops
+  that orchestrator's firing.** The round fails with the error, each round,
+  until the schedule is changed or deleted; schedules due after it wait too.
 - **The engine can't make a step's side effects safe to repeat.** It retries;
   each step has to recognise a repeat itself, with its idempotency key.
 - **A time limit doesn't stop a step's code.** A step that ignores its
