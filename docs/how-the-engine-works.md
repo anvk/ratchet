@@ -127,6 +127,8 @@ step_runs:      (none)
 
 There are no steps yet. Nobody has run the function, so nobody knows what its first step is. The process that starts runs never runs your workflow's code; that's a worker's job.
 
+One kind of run isn't marked straight away: a run that has to wait its turn behind others (section 12).
+
 ---
 
 ## 6. Workers: the loop that does the work
@@ -225,7 +227,7 @@ Why refused? Saving a result uses the same ownership check as a heartbeat: the s
 
 That's why `score-risk` sets `leaseMs: 10_000`: a normal risk check blocks for 3 to 4.5 seconds, so 10 seconds leaves room for that while still recovering a stuck one quickly.
 
-**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 13).
+**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 14).
 
 The orchestrator never runs your code. It only moves steps back to `ready`.
 
@@ -315,7 +317,7 @@ await ctx.step("screen-sanctions", () => screenSanctions(...), { maxAttempts: 4,
 
 **When the orchestrator fails a step.** A step that loses its worker on its last attempt is failed by the orchestrator's sweep, not by a worker. The orchestrator doesn't have your code, so it can't replay the function. It **marks** the run instead, the same mark a new run gets (section 5), and the next free worker advances it.
 
-**Resuming a failed run (redrive).** Once you've fixed the cause, you don't have to start again from the beginning. `redriveRun` (the **Resume run** button on the run page) puts the same run back to `running`. It keeps every step that succeeded, **deletes** the ones that didn't, and marks the run. A worker then replays the function: the saved results come straight back, the function reaches the point where it stopped, and it asks for the missing steps as if for the first time. So a resumed step is a new row with a fresh set of attempts.
+**Resuming a failed run (redrive).** Once you've fixed the cause, you don't have to start again from the beginning. `redriveRun` (the **Resume run** button on the run page) puts the same run back to `queued`. It keeps every step that succeeded, **deletes** the ones that didn't, and marks the run. A worker then replays the function: the saved results come straight back, the function reaches the point where it stopped, and it asks for the missing steps as if for the first time. So a resumed step is a new row with a fresh set of attempts.
 
 Nothing is lost by deleting: the events table still has every earlier attempt. And it is safe against a worker that somehow still holds one of the old steps, because the row its claim points at is gone, so its heartbeat fails and its result is refused.
 
@@ -336,7 +338,42 @@ The dashboard shows the reason next to the Failed badge.
 
 ---
 
-## 12. Claim order: which step a worker picks next
+## 12. Concurrency groups: runs that mustn't overlap
+
+Some runs must not happen at the same time. Two payments from the same account are the classic case: each checks the balance, each sees enough money, and together they spend it twice. Running them one after the other fixes that, and a workflow can ask for it:
+
+```ts
+defineWorkflow<PaymentInput>({
+  name: "payment",
+  version: "1",
+  concurrency: { key: (input) => (input.account ? `account:${input.account}` : null), limit: 1 },
+  async run(ctx) { ... },
+});
+```
+
+When a run starts, the engine calls `key` with the run's input. Runs that get the same key form a **group**, and at most `limit` runs of a group are in progress at once. A run whose key is `null` is in no group and never waits. Payments from different accounts get different keys, so they don't hold each other up.
+
+**How a run waits.** Remember from section 5 that a new run is **marked**, and that the mark is what makes a worker run its code. A run whose group is full is simply created **without the mark**. No worker looks at it, its function never runs, and so it has no steps. It stays `queued`.
+
+**How it gets its turn.** A run in a group holds one of the group's **slots** from the moment it is admitted (`admitted_at`) until it finishes. When a run finishes, in the same transaction that finishes it, the store looks for the group's oldest waiting run and **admits** it: sets `admitted_at`, marks it, and writes `run_admitted`. From then on it is an ordinary run.
+
+```
+payment A (acct_shared)   run_queued → run_admitted → run_started → ... → run_succeeded
+payment B (acct_shared)   run_queued → run_waiting ─────────────────────▶ run_admitted → run_started → ...
+payment C (acct_shared)   run_queued → run_waiting ──────────────────────────────────────────────────▶ ...
+```
+
+**Slots are counted, never stored.** There is no "slots in use" number that could drift. Whenever the store needs to know, it counts the group's runs that are admitted and not finished. A run that fails frees its slot exactly as one that succeeds does, because both set `finished_at`.
+
+**Two runs starting at the same instant.** Both would count "0 in use" and both would go ahead. So starting, finishing and redriving a run all take a **lock on the group's key** before they count, and hold it until their transaction ends. Whoever comes second waits, then counts again and sees the first. It is a Postgres advisory lock, which needs no row to exist: just a number made from the key.
+
+**Redrive.** A failed run gave up its slot when it failed, and another run may have taken it since. So a redriven run goes back in line, as a newly started run would, and waits if the group is full.
+
+Try the **Payments from one account (one at a time)** preset: press **Start run** three or four times and watch the list. One payment runs while the rest sit at **Queued**, and each starts as the one before it finishes.
+
+---
+
+## 13. Claim order: which step a worker picks next
 
 When several steps are ready, which one does a worker take? That's the `claimOrder` setting (`demo/workflows/engine.ts`):
 
@@ -348,7 +385,7 @@ Every step is still saved separately in all three modes. `sticky` is only a pref
 
 ---
 
-## 13. Idempotency keys: protecting against duplicates
+## 14. Idempotency keys: protecting against duplicates
 
 Leases and retries both mean a step can run **more than once**: in the freeze example, worker-3 really did compute the risk score, and its work was thrown away. If a step does something with side effects and then fails, or its worker crashes before saving, the next attempt does it again. So steps run **at least once**, and any step with side effects must be safe to repeat.
 
@@ -374,7 +411,7 @@ The run would even show **Passed**. Nothing would look wrong.
 
 ---
 
-## 14. Shutting down gracefully
+## 15. Shutting down gracefully
 
 When you press Ctrl+C on a worker (`closeOnSignals`):
 
@@ -384,7 +421,7 @@ When you press Ctrl+C on a worker (`closeOnSignals`):
 
 ---
 
-## 15. The store interface: why Postgres is swappable
+## 16. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -404,7 +441,7 @@ The store has rows but not your code, so the methods that advance a run are hand
 
 ---
 
-## 16. The whole picture
+## 17. The whole picture
 
 ```
  Dashboard ──HTTP──▶ API ──startRun──▶ ┌──────────── Postgres ────────────┐

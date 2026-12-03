@@ -8,6 +8,7 @@ import type {
   ClaimOrder,
   EventFields,
   FinalFailure,
+  RunConcurrency,
   SavedStep,
   StepDefaults,
   WorkflowDefinition,
@@ -59,18 +60,105 @@ async function syncWorkflows(workflows: WorkflowDefinition[]) {
 }
 
 /**
- * Creates a run, marked to be advanced, and returns its id. It has no steps
- * yet: they appear as its code asks for them. The workflow must already be
- * saved by syncWorkflows.
+ * Marks a run as needing its workflow's code run again. For changes made where
+ * that code can't be run: by a process that isn't a worker, such as the
+ * orchestrator or whoever starts a run.
+ */
+async function markForAdvance({ trx, runId }: { trx: Tx; runId: string }) {
+  await trx
+    .updateTable("workflow_runs")
+    .set({ advance_at: sql<Date>`clock_timestamp()` })
+    .where("id", "=", runId)
+    .execute();
+}
+
+/**
+ * Takes the lock of one concurrency group until the transaction ends. Counting
+ * a group's slots and giving them away happens under it, so two transactions
+ * can never both see the same free slot. It needs no row to exist. The order
+ * everywhere is the run's lock, then its group's, then its steps'.
+ */
+async function lockGroup({ trx, key }: { trx: Tx; key: string }) {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(trx);
+}
+
+/** How many runs of a group hold a slot: admitted and not finished. Call it with the group locked. */
+async function slotsInUse({ trx, key }: { trx: Tx; key: string }): Promise<number> {
+  const { count } = await trx
+    .selectFrom("workflow_runs")
+    .select((eb) => eb.fn.countAll<string>().as("count"))
+    .where("concurrency_key", "=", key)
+    .where("admitted_at", "is not", null)
+    .where("finished_at", "is", null)
+    .executeTakeFirstOrThrow();
+  return Number(count);
+}
+
+/**
+ * Gives free slots in a group to its waiting runs, oldest first, for as long
+ * as there are both. A run given a slot is marked, so a worker runs its code.
+ * Until then nothing about a waiting run can change: it has no step to claim
+ * and no worker looks at it. Call it with the group locked.
+ */
+async function admitWaitingRuns({ trx, key }: { trx: Tx; key: string }) {
+  for (;;) {
+    const next = await trx
+      .selectFrom("workflow_runs")
+      .select(["id", "concurrency_limit"])
+      .where("concurrency_key", "=", key)
+      .where("admitted_at", "is", null)
+      .where("finished_at", "is", null)
+      .orderBy("created_at")
+      .orderBy("id")
+      .limit(1)
+      .executeTakeFirst();
+    if (!next) return;
+    if ((await slotsInUse({ trx, key })) >= next.concurrency_limit!) return;
+
+    await trx
+      .updateTable("workflow_runs")
+      .set({ admitted_at: sql<Date>`clock_timestamp()` })
+      .where("id", "=", next.id)
+      .execute();
+    await emit({ trx, runId: next.id, type: "run_admitted" });
+    await markForAdvance({ trx, runId: next.id });
+  }
+}
+
+/**
+ * Lets a run that was just created or redriven go ahead. A run in no group is
+ * marked at once. A run in a group takes its place in line behind the runs
+ * already waiting, and is marked now only if that gets it a slot.
+ */
+async function markOrWait({ trx, runId, key }: { trx: Tx; runId: string; key: string | null }) {
+  if (key === null) return markForAdvance({ trx, runId });
+
+  await lockGroup({ trx, key });
+  await admitWaitingRuns({ trx, key });
+  const run = await trx
+    .selectFrom("workflow_runs")
+    .select("admitted_at")
+    .where("id", "=", runId)
+    .executeTakeFirstOrThrow();
+  if (run.admitted_at === null) await emit({ trx, runId, type: "run_waiting" });
+}
+
+/**
+ * Creates a run and returns its id. It has no steps yet: they appear as its
+ * code asks for them, once the run is marked to be advanced. That is at once,
+ * unless it is in a concurrency group with no slot free. The workflow must
+ * already be saved by syncWorkflows.
  */
 async function startRun({
   definition,
   input = {},
   idempotencyKey,
+  concurrency,
 }: {
   definition: WorkflowDefinition;
   input?: unknown;
   idempotencyKey?: string;
+  concurrency?: RunConcurrency;
 }): Promise<string> {
   return db.transaction().execute(async (trx) => {
     const workflow = await trx
@@ -87,7 +175,8 @@ async function startRun({
         workflow_version: definition.version,
         input: JSON.stringify(input),
         idempotency_key: idempotencyKey ?? null,
-        advance_at: sql<Date>`clock_timestamp()`,
+        concurrency_key: concurrency?.key ?? null,
+        concurrency_limit: concurrency?.limit ?? null,
       })
       // Handles two identical requests racing: the loser waits, then does nothing.
       .onConflict((oc) => oc.column("idempotency_key").doNothing())
@@ -105,6 +194,7 @@ async function startRun({
     }
 
     await emit({ trx, runId: run.id, type: "run_queued" });
+    await markOrWait({ trx, runId: run.id, key: concurrency?.key ?? null });
     return run.id;
   });
 }
@@ -335,7 +425,8 @@ async function skipUnfinishedSteps({ trx, runId }: { trx: Tx; runId: string }) {
  *   the reason the decision gives.
  *
  * A run lasts exactly as long as its code. When it finishes either way, every
- * step that hasn't finished is skipped.
+ * step that hasn't finished is skipped, and if the run is in a concurrency
+ * group, its slot goes to the group's oldest waiting run.
  *
  * A run that has already finished is left alone.
  */
@@ -351,7 +442,7 @@ async function applyAdvance({
   const run = await trx
     .selectFrom("workflow_runs as r")
     .innerJoin("workflows as w", "w.id", "r.workflow_id")
-    .select(["r.status", "r.input", "r.finished_at", "w.name as workflow"])
+    .select(["r.status", "r.input", "r.finished_at", "r.concurrency_key", "w.name as workflow"])
     .where("r.id", "=", runId)
     .executeTakeFirstOrThrow();
   if (run.finished_at !== null) return [];
@@ -363,8 +454,10 @@ async function applyAdvance({
     .updateTable("workflow_runs")
     .set({
       advance_at: null,
-      // A run starts the first time its code runs.
-      ...(run.status === "queued" ? { status: "running", started_at: sql<Date>`now()` } : {}),
+      // A run starts the first time its code runs, and again after a redrive.
+      ...(run.status === "queued"
+        ? { status: "running", started_at: sql<Date>`coalesce(started_at, now())` }
+        : {}),
     })
     .where("id", "=", runId)
     .execute();
@@ -423,20 +516,11 @@ async function applyAdvance({
       detail: { step: decision.step, error: decision.error, failureReason: decision.reason },
     });
   }
+  if (run.concurrency_key !== null) {
+    await lockGroup({ trx, key: run.concurrency_key });
+    await admitWaitingRuns({ trx, key: run.concurrency_key });
+  }
   return [];
-}
-
-/**
- * Marks a run as needing its workflow's code run again. For changes made where
- * that code can't be run: by a process that isn't a worker, such as the
- * orchestrator.
- */
-async function markForAdvance({ trx, runId }: { trx: Tx; runId: string }) {
-  await trx
-    .updateTable("workflow_runs")
-    .set({ advance_at: sql<Date>`clock_timestamp()` })
-    .where("id", "=", runId)
-    .execute();
 }
 
 /**
@@ -752,9 +836,12 @@ async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Pro
 /**
  * Resumes a run that failed for a redrivable reason, and returns whether it
  * did. Steps that succeeded keep their outputs and never run again. Every
- * other step is deleted, and the run is marked: when its code runs again it
- * gets the saved outputs back, reaches the point where it stopped, and asks
- * for the missing steps afresh, exactly as on a first run.
+ * other step is deleted, and the run is queued and marked: when its code runs
+ * again it gets the saved outputs back, reaches the point where it stopped, and
+ * asks for the missing steps afresh, exactly as on a first run.
+ *
+ * A run in a concurrency group gave up its slot when it failed. It goes back
+ * in line as a newly started run would, and waits if the group is full.
  *
  * Deleting is safe against a worker still holding one of those steps. Its
  * claim names the row, and the row is gone, so its heartbeat fails and its
@@ -765,7 +852,7 @@ async function redriveRun({ runId }: { runId: string }): Promise<boolean> {
     // Lock and read in one query: lockRun throws when the row is missing.
     const run = await trx
       .selectFrom("workflow_runs")
-      .select(["status", "failure_reason"])
+      .select(["status", "failure_reason", "concurrency_key"])
       .where("id", "=", runId)
       .forNoKeyUpdate()
       .executeTakeFirst();
@@ -778,11 +865,17 @@ async function redriveRun({ runId }: { runId: string }): Promise<boolean> {
       .execute();
     await trx
       .updateTable("workflow_runs")
-      .set({ status: "running", error: null, failure_reason: null, finished_at: null })
+      .set({
+        status: "queued",
+        error: null,
+        failure_reason: null,
+        finished_at: null,
+        admitted_at: null,
+      })
       .where("id", "=", runId)
       .execute();
     await emit({ trx, runId, type: "run_redriven" });
-    await markForAdvance({ trx, runId });
+    await markOrWait({ trx, runId, key: run.concurrency_key });
     return true;
   });
 }

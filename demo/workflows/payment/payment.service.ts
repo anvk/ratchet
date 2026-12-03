@@ -110,10 +110,13 @@ function simulateRisk({
 export async function receivePayment({
   paymentId,
   amountCents,
+  from,
   simulation,
 }: {
   paymentId: string;
   amountCents?: number;
+  /** The sender's account. A default one if not given. */
+  from?: string;
   simulation: Simulation;
 }) {
   await pause({ simulation, minMs: 500, maxMs: 1000 });
@@ -121,7 +124,7 @@ export async function receivePayment({
     paymentId,
     amountCents:
       amountCents ?? Math.round(simulation.random({ label: "amount", min: 1_000, max: 250_000 })),
-    from: "acct_sender",
+    from: from ?? "acct_sender",
     to: "acct_merchant",
   };
 }

@@ -81,7 +81,7 @@ orchestrator, so they hold while at least one orchestrator is running.
   `nondeterministic`.
 - **A failed run can be resumed if a fix could cure it.** Redriving a run that
   failed with `attempts_exhausted`, `lost_worker`, `unknown_step`,
-  `workflow_error` or `nondeterministic` makes it `running` again, as the same
+  `workflow_error` or `nondeterministic` makes it `queued` again, as the same
   run. Steps that succeeded keep their outputs and never run again. Every other
   step is removed, and asked for again, with fresh attempts, when the
   workflow's code gets back to it. `non_retryable` runs can't be redriven.
@@ -120,6 +120,29 @@ orchestrator, so they hold while at least one orchestrator is running.
   stays on the worker that started it while that worker is free; any worker
   can still carry it on.
 
+## Concurrency groups
+
+A workflow with `concurrency` puts each run in a group, by a key worked out
+from the run's input, and limits how many runs of a group are in progress at
+once.
+
+- **A group never has more runs in progress than its limit,** however many
+  start, finish or are redriven at the same moment. A run is in progress from
+  when it is admitted until it finishes.
+- **A waiting run does nothing.** Its code isn't run and it has no steps until
+  it is admitted.
+- **Waiting runs are admitted oldest first.**
+- **A run that finishes hands its slot on in the same transaction,** whether it
+  succeeded or failed. Slots are counted from the runs themselves, never kept
+  as a number, so one can't be lost.
+- **Runs of different groups never wait for each other,** and a run whose key
+  is `null` is in no group.
+- **A redriven run goes back in line.** It gave up its slot when it failed, and
+  waits if its group is full by then.
+- **A run keeps the key and limit it started with.** Changing a workflow's
+  `limit` applies to runs started afterwards, and makes no new version.
+- **A key function that throws starts no run.** `startRun` throws its error.
+
 ## Limitations
 
 - **Lost steps wait for an orchestrator.** With none running, a step whose
@@ -129,6 +152,8 @@ orchestrator, so they hold while at least one orchestrator is running.
 - **After a redrive, a step's row no longer shows its earlier failure.** The
   row is new, with its attempts counted from 1. The earlier attempts are only in
   the run's events.
+- **A run that never finishes keeps its group's slot.** The runs waiting behind
+  it wait for as long as it takes.
 - **The engine can't make a step's side effects safe to repeat.** It retries;
   each step has to recognise a repeat itself, with its idempotency key.
 - **A step can run for as long as it likes.** Nothing cuts it off.

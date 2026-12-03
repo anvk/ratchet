@@ -105,5 +105,32 @@ export const doomed = defineWorkflow({
   },
 });
 
+interface GroupInput {
+  /** The run's concurrency group. Without one it is in no group. */
+  group?: string;
+  /** How long the step takes. */
+  ms?: number;
+}
+
+/** A one-step workflow whose runs are grouped by input.group, `limit` at a time. */
+const grouped = ({ name, limit }: { name: string; limit: number }) =>
+  defineWorkflow<GroupInput>({
+    name,
+    version: "1",
+    concurrency: { key: (input) => input.group ?? null, limit },
+    async run(ctx) {
+      await ctx.step("work", async () => {
+        if (ctx.input.ms) await sleep(ctx.input.ms);
+        return null;
+      });
+    },
+  });
+
+/** Runs of one group go one at a time. */
+export const exclusive = grouped({ name: "exclusive", limit: 1 });
+
+/** Runs of one group go two at a time. */
+export const paired = grouped({ name: "paired", limit: 2 });
+
 /** The workflows the test workers know. */
-export const workflows = [pipeline, slow, flaky, doomed];
+export const workflows = [pipeline, slow, flaky, doomed, exclusive, paired];
