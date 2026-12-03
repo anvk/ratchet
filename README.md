@@ -242,6 +242,7 @@ dashboard on top.
 | `workflow_runs` | One row each time a workflow is started, with the version it started on |
 | `step_runs`     | Each step a run has asked for, and how it went; workers claim from here |
 | `events`        | Append-only history of every state change                               |
+| `outbox`        | One row per message that there is work for a worker                     |
 
 The full definition is in
 [`workflowEngine/src/stores/postgres/schema.sql`](workflowEngine/src/stores/postgres/schema.sql). TypeScript types

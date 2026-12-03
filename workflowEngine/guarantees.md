@@ -211,6 +211,22 @@ once.
   never fires, both or neither of `cron` and `at`, an empty name, or a change
   from one kind of schedule to the other.
 
+## Messages
+
+- **Work for a worker and its message are saved together.** Whenever a change
+  leaves a run to advance or a step to claim, the store saves a `work_ready`
+  row in the `outbox` table in the same transaction. If the change isn't saved,
+  neither is the message, and the other way round.
+- **A message says only that there is work.** It names no run and no step, so
+  it never decides who does what: claiming does.
+- **Work a worker already holds gets no message.** A step its worker takes in
+  the same transaction that made it ready saves none. Neither does a change
+  that makes no work: a run that waits for its group, a run that finishes or
+  is cancelled without freeing a slot another run is waiting for, a late
+  result that is refused.
+- **A retry's message waits with it.** It is saved with the failure, and is due
+  at the moment the step can be claimed again.
+
 ## Limitations
 
 - **Lost steps wait for an orchestrator.** With none running, a step whose
@@ -273,3 +289,5 @@ once.
   runs, and a run in progress carries on with the new code.
 - **Idle workers ask the database for work every `pollMs`,** whether or not
   there is any.
+- **Nothing reads the outbox or empties it.** Workers find work by asking the
+  store every `pollMs`, and the table grows by a row for each message.

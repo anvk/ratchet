@@ -42,6 +42,13 @@ export interface Events {
   worker_id: string | null;
 }
 
+export interface Outbox {
+  available_at: Generated<Timestamp>;
+  created_at: Generated<Timestamp>;
+  id: Generated<Int8>;
+  type: string;
+}
+
 export interface Schedules {
   created_at: Generated<Timestamp>;
   cron: string | null;
@@ -105,6 +112,7 @@ export interface Workflows {
 
 export interface DB {
   events: Events;
+  outbox: Outbox;
   schedules: Schedules;
   step_runs: StepRuns;
   workflow_runs: WorkflowRuns;
