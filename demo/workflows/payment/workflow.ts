@@ -32,6 +32,12 @@ export interface PaymentInput {
   vendorDownMs?: number;
   /** Makes the first ledger write succeed but report a timeout, so it gets retried. */
   ledgerTimeout?: boolean;
+  /**
+   * The sender's account. Payments from the same account run one at a time, so
+   * two of them can't both pass the balance check before either is posted.
+   * Without it, a payment is in no group.
+   */
+  account?: string;
 }
 
 /**
@@ -62,6 +68,7 @@ export default describeWorkflow<PaymentInput>({
   title: "Process a payment",
   description:
     "Takes a fake payment through account checks, runs the risk and sanctions checks side by side, then posts it to the ledger.",
+  concurrency: { key: (input) => (input.account ? `account:${input.account}` : null), limit: 1 },
   steps: {
     "receive-payment": {
       title: "Receive payment",
@@ -96,6 +103,7 @@ export default describeWorkflow<PaymentInput>({
       ...(await receivePayment({
         paymentId: ctx.runId,
         amountCents: input.amountCents,
+        from: input.account,
         simulation: simulationFor({ step, input }),
       })),
       // Read inside the step, so it is saved and the same on every replay.

@@ -5,7 +5,12 @@
 --   workflows                         what can be run
 --   workflow_runs, step_runs, events  what has been run, and what happened
 
-CREATE TYPE workflow_run_status AS ENUM ('queued', 'running', 'succeeded', 'failed');
+CREATE TYPE workflow_run_status AS ENUM (
+  'queued',    -- created or redriven, and its code hasn't run since
+  'running',
+  'succeeded',
+  'failed'
+);
 
 CREATE TYPE step_run_status AS ENUM (
   'ready',     -- can be claimed now
@@ -52,8 +57,9 @@ CREATE TABLE workflow_runs (
   started_at  timestamptz,
   finished_at timestamptz,
   -- Set when something has happened that the workflow's code should see: the
-  -- run was created or redriven, or a step failed for good with no worker at hand. A worker
-  -- with the run's version runs the code again and clears it.
+  -- run was created or redriven (and, in a group, given a slot), or a step
+  -- failed for good with no worker at hand. A worker with the run's version
+  -- runs the code again and clears it.
   advance_at  timestamptz,
   -- What the workflow's code returned. Null until the run succeeds.
   output      jsonb,
@@ -61,12 +67,24 @@ CREATE TABLE workflow_runs (
   error       text,
   -- Why the run failed: its step's reason, if a step failed it.
   failure_reason failure_reason,
-  CHECK ((status = 'failed') = (failure_reason IS NOT NULL))
+  -- The run's concurrency group and how many of its runs may be in progress at
+  -- once, both from the workflow when the run started. Null: the run is in no group.
+  concurrency_key   text,
+  concurrency_limit int CHECK (concurrency_limit > 0),
+  -- When a run in a group was given a slot. Null while it waits for one, and
+  -- for a run in no group. A slot is held from here until finished_at.
+  admitted_at timestamptz,
+  CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK ((concurrency_key IS NULL) = (concurrency_limit IS NULL))
 );
 
 -- Keyset pagination for the runs list, with and without a status filter.
 CREATE INDEX workflow_runs_list_idx ON workflow_runs (created_at DESC, id DESC);
 CREATE INDEX workflow_runs_status_list_idx ON workflow_runs (status, created_at DESC, id DESC);
+
+-- Counts a group's slots and finds its oldest waiting run, among unfinished runs only.
+CREATE INDEX workflow_runs_group_idx ON workflow_runs (concurrency_key, created_at, id)
+  WHERE concurrency_key IS NOT NULL AND finished_at IS NULL;
 
 -- Lets a worker find a run whose code is waiting to be run.
 CREATE INDEX workflow_runs_advance_idx ON workflow_runs (advance_at)

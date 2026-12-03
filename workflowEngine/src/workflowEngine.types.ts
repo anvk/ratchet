@@ -96,6 +96,27 @@ export interface ReplayRequest<Input = unknown> {
   steps: Record<string, SavedStep>;
 }
 
+/**
+ * Keeps runs of a workflow from overlapping. Each run's key, worked out from
+ * its input, puts it in a group, and only `limit` runs of a group are in
+ * progress together.
+ */
+export interface WorkflowConcurrency<Input = any> {
+  /**
+   * Computed from a run's input when it starts. Runs with the same key form a
+   * group. Null puts the run in no group, so it never waits.
+   */
+  key: (input: Input) => string | null;
+  /** How many runs of a group may be in progress at once. The rest wait for one to finish, oldest first. */
+  limit: number;
+}
+
+/** The group a run belongs to, as the store is given it. */
+export interface RunConcurrency {
+  key: string;
+  limit: number;
+}
+
 /** A workflow as its author writes it, passed to defineWorkflow. */
 export interface WorkflowDefinition<Input = any> {
   /** Stable identifier, unique within the registry. */
@@ -110,6 +131,8 @@ export interface WorkflowDefinition<Input = any> {
    * order. Leave it alone for a fix those runs can pick up.
    */
   version: string;
+  /** Keeps runs that share a key from overlapping. Runs are not limited by default. */
+  concurrency?: WorkflowConcurrency<Input>;
   /**
    * The workflow's code. It asks for steps with `ctx.step`, and whatever it
    * returns is the run's output. It is run again from the top whenever one of
@@ -199,13 +222,21 @@ export interface EventFields {
  * heartbeat fails and its result is refused. Since a run is only ever advanced under its lock, two steps finishing
  * at once are seen one after the other, and a step waiting for both is asked
  * for once.
+ *
+ * A run in a concurrency group holds one of the group's slots from when it is
+ * admitted until it finishes. A run without a slot waits: it isn't marked, so
+ * its code doesn't run. Whenever a run in a group finishes, its slot goes to
+ * the group's oldest waiting run, which is marked. A group never has more runs
+ * holding a slot than its limit, however many start or finish at once.
  */
 export interface WorkflowStore {
   /** Saves each workflow's name and version, so runs of it can be started. Safe to repeat. */
   syncWorkflows(workflows: WorkflowDefinition[]): Promise<void>;
   /**
    * Creates a run and returns its id. The run has no steps yet: it is marked
-   * for a worker to advance, which is when its code first runs.
+   * for a worker to advance, which is when its code first runs. With
+   * `concurrency`, which the engine works out from the workflow and the input,
+   * the run joins that group, and is only marked once it has a slot.
    * If the caller's idempotencyKey was already used, creates nothing and returns
    * the existing run's id.
    */
@@ -213,6 +244,7 @@ export interface WorkflowStore {
     definition: WorkflowDefinition;
     input?: unknown;
     idempotencyKey?: string;
+    concurrency?: RunConcurrency;
   }): Promise<string>;
   /**
    * Advances a run that is marked for it and belongs to one of these
@@ -279,8 +311,9 @@ export interface WorkflowStore {
    * Resumes a run that failed for a reason in REDRIVABLE_FAILURE_REASONS.
    * Steps that succeeded keep their outputs. Every other step is removed, and
    * is asked for again, as a new step, when the workflow's code gets back to
-   * it. The run is marked to be advanced. Returns false, changing nothing, for
-   * any other run.
+   * it. The run is queued again and marked to be advanced. A run in a group
+   * gave up its slot when it failed, so it goes back in line, and waits if the
+   * group is full. Returns false, changing nothing, for any other run.
    */
   redriveRun(request: { runId: string }): Promise<boolean>;
   /** Releases connections or file handles. */
@@ -336,7 +369,8 @@ export interface WorkflowEngine {
   sync(): Promise<void>;
   /**
    * Starts a run of one of this engine's workflows, by name, and returns its
-   * id. Throws UnknownWorkflowError, creating nothing, for any other name. See
+   * id. Throws UnknownWorkflowError, creating nothing, for any other name. If
+   * the workflow has `concurrency`, the run waits its turn in its group. See
    * WorkflowStore.startRun for idempotencyKey.
    */
   startRun(request: {

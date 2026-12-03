@@ -139,7 +139,7 @@ test("redriving a run that ran out of attempts resumes it from the failed step",
   assert.equal(await countEvents(runId, "run_redriven"), 1);
 });
 
-test("a redriven run is running again, with only its succeeded steps, until a worker takes it up", async () => {
+test("a redriven run is queued again, with only its succeeded steps, until a worker takes it up", async () => {
   // Unknown to the worker processes, so nothing takes it up before the test looks.
   const stuck = defineWorkflow({
     name: "redrive-stuck",
@@ -173,7 +173,7 @@ test("a redriven run is running again, with only its succeeded steps, until a wo
   assert.equal(await store.redriveRun({ runId }), true);
 
   const run = await runRow(runId);
-  assert.equal(run.status, "running");
+  assert.equal(run.status, "queued");
   assert.equal(run.finished_at, null);
   assert.deepEqual(
     (await stepRows(runId)).map(({ name, status }) => ({ name, status })),
@@ -191,6 +191,7 @@ test("a redriven run is running again, with only its succeeded steps, until a wo
       { name: "beside", status: "ready", attempt: 0 },
     ],
   );
+  assert.equal((await runRow(runId)).status, "running");
   await db.deleteFrom("workflow_runs").where("id", "=", runId).execute();
 });
 

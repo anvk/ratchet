@@ -5,18 +5,11 @@
 
 import type { ColumnType } from "kysely";
 
-export type FailureReason =
-  | "attempts_exhausted"
-  | "lost_worker"
-  | "non_retryable"
-  | "nondeterministic"
-  | "unknown_step"
-  | "workflow_error";
+export type FailureReason = "attempts_exhausted" | "lost_worker" | "non_retryable" | "nondeterministic" | "unknown_step" | "workflow_error";
 
-export type Generated<T> =
-  T extends ColumnType<infer S, infer I, infer U>
-    ? ColumnType<S, I | undefined, U>
-    : ColumnType<T, T | undefined, T>;
+export type Generated<T> = T extends ColumnType<infer S, infer I, infer U>
+  ? ColumnType<S, I | undefined, U>
+  : ColumnType<T, T | undefined, T>;
 
 export type Int8 = ColumnType<string, bigint | number | string, bigint | number | string>;
 
@@ -70,7 +63,10 @@ export interface StepRuns {
 }
 
 export interface WorkflowRuns {
+  admitted_at: Timestamp | null;
   advance_at: Timestamp | null;
+  concurrency_key: string | null;
+  concurrency_limit: number | null;
   created_at: Generated<Timestamp>;
   error: string | null;
   failure_reason: FailureReason | null;

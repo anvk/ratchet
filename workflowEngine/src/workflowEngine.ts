@@ -2,6 +2,7 @@ import { DEFAULT_ENGINE_SETTINGS } from "./workflowEngine.constants.ts";
 import type {
   AdvanceRun,
   Registry,
+  RunConcurrency,
   WorkflowDefinition,
   WorkflowEngine,
   WorkflowEngineSettings,
@@ -27,7 +28,31 @@ export function defineWorkflow<Input = unknown>(
   if (typeof definition.run !== "function") {
     throw new Error(`Workflow ${definition.name} needs a run function`);
   }
+  if (
+    definition.concurrency !== undefined &&
+    !(Number.isInteger(definition.concurrency.limit) && definition.concurrency.limit > 0)
+  ) {
+    throw new Error(`Workflow ${definition.name} needs a whole, positive concurrency limit`);
+  }
   return definition;
+}
+
+/**
+ * The concurrency group a run of a workflow with this input belongs to, or
+ * undefined when the workflow has no `concurrency` or its key is null. Runs
+ * the workflow's key function, which is user code, so the store never has to.
+ */
+function concurrencyFor({
+  definition,
+  input,
+}: {
+  definition: WorkflowDefinition;
+  input: unknown;
+}): RunConcurrency | undefined {
+  const key = definition.concurrency?.key(input);
+  return definition.concurrency && key != null
+    ? { key, limit: definition.concurrency.limit }
+    : undefined;
 }
 
 /**
@@ -96,7 +121,13 @@ export function createWorkflowEngine({
     startRun({ workflow, input, idempotencyKey }) {
       const definition = registry.get(workflow);
       if (!definition) return Promise.reject(new UnknownWorkflowError(workflow));
-      return store.startRun({ definition, input, idempotencyKey });
+      try {
+        const concurrency = concurrencyFor({ definition, input });
+        return store.startRun({ definition, input, idempotencyKey, concurrency });
+      } catch (err) {
+        // The workflow's key function threw. No run is created.
+        return Promise.reject(err);
+      }
     },
     redriveRun: (runId) => store.redriveRun({ runId }),
     runWorker: ({ workerId } = {}) =>
