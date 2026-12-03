@@ -156,5 +156,36 @@ export const stalling = defineWorkflow<StallingInput>({
   },
 });
 
-/** The workflows the test workers know. */
+/** One quick step returning its input, for the schedule tests to start on a schedule. */
+export const scheduled = defineWorkflow<{ from?: string }>({
+  name: "scheduled",
+  version: "1",
+  run: (ctx) => ctx.step("only", () => ctx.input),
+});
+
+interface ScheduledExclusiveInput {
+  /** How long the step takes. */
+  ms?: number;
+}
+
+/** A workflow for the schedule tests whose runs go one at a time. */
+export const scheduledExclusive = defineWorkflow<ScheduledExclusiveInput>({
+  name: "scheduled-exclusive",
+  version: "1",
+  concurrency: { key: () => "scheduled-exclusive", limit: 1 },
+  run: (ctx) =>
+    ctx.step("only", async () => {
+      await sleep(ctx.input.ms ?? 50);
+      return { done: true };
+    }),
+});
+
+/**
+ * Workflows the schedule tests create schedules for, kept apart from `workflows`
+ * so an orchestrator built from the default list never fires them. Workers and
+ * the harness load both.
+ */
+export const scheduledWorkflows = [scheduled, scheduledExclusive];
+
+/** The workflows the test workers know, beside the scheduled ones. */
 export const workflows = [pipeline, slow, flaky, doomed, exclusive, paired, stalling];

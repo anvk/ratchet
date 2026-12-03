@@ -17,6 +17,8 @@ export type {
   Registry,
   ReplayRequest,
   RunConcurrency,
+  ScheduledRun,
+  ScheduleName,
   SavedStep,
   StepDefaults,
   StepFunction,
