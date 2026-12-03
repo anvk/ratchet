@@ -5,6 +5,7 @@
 --   workflows                         what can be run
 --   schedules                         what is started by the clock
 --   workflow_runs, step_runs, events  what has been run, and what happened
+--   outbox                            messages about work for a worker
 
 CREATE TYPE workflow_run_status AS ENUM (
   'queued',    -- created or redriven, and its code hasn't run since
@@ -186,3 +187,18 @@ CREATE TABLE events (
 );
 
 CREATE INDEX events_run_idx ON events (run_id, id);
+
+-- One row per message, saved in the same transaction as the change it is
+-- about, so there is a message exactly when the change was saved.
+CREATE TABLE outbox (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  -- 'work_ready': there is a run to advance or a step to claim. It doesn't say
+  -- which.
+  type         text NOT NULL,
+  -- The message means nothing before this. Later than created_at for a step
+  -- waiting to retry: its message waits with it.
+  available_at timestamptz NOT NULL DEFAULT now(),
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX outbox_available_idx ON outbox (available_at, id);

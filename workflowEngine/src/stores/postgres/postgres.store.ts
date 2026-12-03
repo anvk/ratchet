@@ -43,6 +43,27 @@ async function emit({
     .execute();
 }
 
+/** A timestamp this many milliseconds from now, by the database's clock. */
+const fromNow = (ms: number) => sql<Date>`now() + (${ms}::int * interval '1 millisecond')`;
+
+/**
+ * Saves a `work_ready` message: there is something for a worker to do, a run
+ * to advance or a step to claim. Every change that makes such work calls this
+ * inside its own transaction, so the work and its message are saved together
+ * or not at all. `inMs` holds the message back, for a step that can't be
+ * claimed until its backoff is over.
+ *
+ * The message doesn't say which run or step. It is saved only for work no
+ * worker already holds: a step its worker takes in the same transaction gets
+ * none.
+ */
+async function announceWork({ trx, inMs = 0 }: { trx: Tx; inMs?: number }) {
+  await trx
+    .insertInto("outbox")
+    .values({ type: "work_ready", available_at: fromNow(inMs) })
+    .execute();
+}
+
 /**
  * Matches the rows of `workflows` (as `w`) that are one of these workflows at
  * the version this process has. A worker's claims are limited by it, so it never
@@ -74,6 +95,7 @@ async function markForAdvance({ trx, runId }: { trx: Tx; runId: string }) {
     .set({ advance_at: sql<Date>`clock_timestamp()` })
     .where("id", "=", runId)
     .execute();
+  await announceWork({ trx });
 }
 
 /**
@@ -253,9 +275,6 @@ async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
   }
   return { rows, saved };
 }
-
-/** A timestamp this many milliseconds from now, by the database's clock. */
-const fromNow = (ms: number) => sql<Date>`now() + (${ms}::int * interval '1 millisecond')`;
 
 /**
  * Gives a ready step to this worker: marks it running as the next attempt,
@@ -643,7 +662,8 @@ async function advanceRun({
       if (!next) return true;
     }
 
-    await applyAdvance({ trx, runId: next.id, advance });
+    const readied = await applyAdvance({ trx, runId: next.id, advance });
+    if (readied.length > 0) await announceWork({ trx });
     return true;
   });
 }
@@ -684,11 +704,14 @@ async function completeStep({
     // Under the run's lock: if another step of this run finishes at the same
     // moment, one of the two advances second and sees both results.
     const readied = await applyAdvance({ trx, runId: claim.runId, advance });
-    if (!claimNext || readied.length === 0) return { completed: true, next: null };
-    // Still inside this transaction, so no other worker ever sees it ready.
+    // With claimNext this worker takes the first step itself, still inside
+    // this transaction, so no other worker ever sees it ready.
+    const [mine, ...others] = claimNext ? readied : [undefined, ...readied];
+    if (others.length > 0) await announceWork({ trx });
+    if (!mine) return { completed: true, next: null };
     return {
       completed: true,
-      next: await takeStep({ trx, stepRunId: readied[0].id, workerId: claim.workerId, defaults }),
+      next: await takeStep({ trx, stepRunId: mine.id, workerId: claim.workerId, defaults }),
     };
   });
 }
@@ -777,6 +800,7 @@ async function failStep({
         workerId: claim.workerId,
         detail: { error, retryInMs },
       });
+      await announceWork({ trx, inMs: retryInMs });
       return { recorded: true, retryInMs, failureReason: null };
     }
 
@@ -793,7 +817,9 @@ async function failStep({
       workerId: claim.workerId,
       detail: { error, failureReason },
     });
-    await applyAdvance({ trx, runId: claim.runId, advance });
+    // The run's code may catch the failure and ask for other steps.
+    const readied = await applyAdvance({ trx, runId: claim.runId, advance });
+    if (readied.length > 0) await announceWork({ trx });
     return { recorded: true, retryInMs: null, failureReason };
   });
 }
@@ -899,6 +925,7 @@ async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Pro
         .where("id", "=", step.id)
         .execute();
       await emit({ trx, runId: step.run_id, type: "step_ready", stepName: step.name });
+      await announceWork({ trx });
       return true;
     });
     if (handled) swept++;
