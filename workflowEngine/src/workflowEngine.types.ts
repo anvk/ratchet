@@ -225,7 +225,8 @@ export interface EventFields {
  * for claimable. `completed`: the run succeeds, with that output. `failed`: the
  * run fails, for that reason. A run lasts exactly as long as its code, so when
  * it finishes either way, every step it asked for that hasn't finished is
- * skipped, and one that was still running is no longer its worker's: its next
+ * stopped: one that hadn't started is skipped, and one that was running fails
+ * with the reason `cancelled` and is no longer its worker's, so its next
  * heartbeat fails and its result is refused. Since a run is only ever advanced under its lock, two steps finishing
  * at once are seen one after the other, and a step waiting for both is asked
  * for once.
@@ -315,7 +316,7 @@ export interface WorkflowStore {
     failureReason: FailureReason | null;
   }>;
   /**
-   * Resumes a run that failed for a reason in REDRIVABLE_FAILURE_REASONS.
+   * Resumes a run that was cancelled, or failed for a reason in REDRIVABLE_FAILURE_REASONS.
    * Steps that succeeded keep their outputs. Every other step is removed, and
    * is asked for again, as a new step, when the workflow's code gets back to
    * it. The run is queued again and marked to be advanced. A run in a group
@@ -323,6 +324,14 @@ export interface WorkflowStore {
    * group is full. Returns false, changing nothing, for any other run.
    */
   redriveRun(request: { runId: string }): Promise<boolean>;
+  /**
+   * Stops a run that hasn't finished, and returns whether it did. The run
+   * becomes `cancelled` at once and its workflow's code is not run again. Its
+   * unfinished steps are stopped as when a run finishes, and if it held a slot
+   * in a concurrency group, the slot goes to the oldest waiting run. Returns
+   * false, changing nothing, for a run that has finished or doesn't exist.
+   */
+  cancelRun(request: { runId: string }): Promise<boolean>;
   /** Releases connections or file handles. */
   close(): Promise<void>;
 }
@@ -397,8 +406,10 @@ export interface WorkflowEngine {
     input?: unknown;
     idempotencyKey?: string;
   }): Promise<string>;
-  /** Resumes a failed run from the steps that didn't succeed. See WorkflowStore.redriveRun. */
+  /** Resumes a failed or cancelled run from the steps that didn't succeed. See WorkflowStore.redriveRun. */
   redriveRun(runId: string): Promise<boolean>;
+  /** Stops a run that hasn't finished. See WorkflowStore.cancelRun. */
+  cancelRun(runId: string): Promise<boolean>;
   /**
    * Runs a worker until the engine is closed. It does two jobs, one at a time:
    * running the code of runs that are marked for it, and claiming and running

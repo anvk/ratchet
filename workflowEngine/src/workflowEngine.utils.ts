@@ -2,6 +2,7 @@
 // client uses it through "@ratchet/engine/utils".
 
 import {
+  FINISHED_RUN_STATUSES,
   REDRIVABLE_FAILURE_REASONS,
   type FailureReason,
   type WorkflowRunStatus,
@@ -41,11 +42,17 @@ export function stepDefaults(settings: StepDefaults): StepDefaults {
   return { leaseMs, maxAttempts, backoffMs, maxBackoffMs, timeoutMs };
 }
 
-/** Whether a run can be resumed: one that failed in a way that redriving it could fix. */
+/** Whether a run can be resumed: one that was cancelled, or failed in a way that redriving it could fix. */
 export function canRedrive(status: WorkflowRunStatus, failureReason: FailureReason | null) {
+  if (status === "cancelled") return true;
   return (
     status === "failed" &&
     failureReason !== null &&
     REDRIVABLE_FAILURE_REASONS.includes(failureReason)
   );
+}
+
+/** Whether a run can be cancelled: any run that hasn't finished. */
+export function canCancel(status: WorkflowRunStatus) {
+  return !FINISHED_RUN_STATUSES.includes(status);
 }

@@ -149,16 +149,23 @@ export interface RunDetail {
 }
 
 /**
- * `POST /runs/:id/redrive` resumes a failed run from the steps that didn't
- * succeed, and returns `{ id }` like starting a run. `404` if the run doesn't
- * exist, `409` unless it failed for a reason in REDRIVABLE_FAILURE_REASONS.
+ * `POST /runs/:id/redrive` resumes a failed or cancelled run from the steps
+ * that didn't succeed, and returns `{ id }` like starting a run. `404` if the
+ * run doesn't exist, `409` unless it was cancelled or failed for a reason in
+ * REDRIVABLE_FAILURE_REASONS.
  */
 
 /**
- * One entry in a run's history. `type` is one of `run_queued`, `run_started`,
- * `run_succeeded`, `run_failed`, `step_ready`, `step_claimed`,
- * `step_succeeded`, `step_failed`, `step_skipped`, `step_lease_expired`,
- * `step_retry_scheduled` or `run_redriven`.
+ * `POST /runs/:id/cancel` stops a run that hasn't finished, and returns
+ * `{ id }`. `404` if the run doesn't exist, `409` if it has finished.
+ */
+
+/**
+ * One entry in a run's history. `type` is one of `run_queued`, `run_waiting`,
+ * `run_admitted`, `run_started`, `run_succeeded`, `run_failed`,
+ * `run_redriven`, `run_cancelled`, `step_ready`, `step_claimed`,
+ * `step_succeeded`, `step_failed`, `step_skipped`, `step_lease_expired` or
+ * `step_retry_scheduled`.
  */
 export interface RunEvent {
   id: string;

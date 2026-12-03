@@ -23,9 +23,11 @@ orchestrator, so they hold while at least one orchestrator is running.
   then, so one of the two finishing steps is seen second, with both results.
 - **A run lasts exactly as long as its workflow's code.** When the code
   returns, the run succeeds with what it returned as its output. When it
-  throws, the run fails with that error. Either way the run is over at once:
-  every step it asked for that hasn't finished becomes `skipped`. One that was
-  still running is told at its next heartbeat, and its result is refused.
+  throws, the run fails with that error. Either way the run is over at once,
+  and every step it asked for that hasn't finished is stopped. One that hadn't
+  started becomes `skipped`. One that was still running becomes `failed`, with
+  the reason `cancelled`; it is told at its next heartbeat, and its result is
+  refused.
 - **A step that fails for good is thrown into the workflow, where it asked for
   the step.** As a `StepFailedError`, with the step's name, reason and message.
   The workflow may catch it and carry on, for example to undo earlier work. If
@@ -86,8 +88,19 @@ orchestrator, so they hold while at least one orchestrator is running.
   crash its worker.
 - **Every failed step and run records why.** `failure_reason` is set exactly
   when the status is `failed` (a database check enforces it): `non_retryable`,
-  `attempts_exhausted`, `lost_worker`, `unknown_step`, `workflow_error` or
-  `nondeterministic`.
+  `attempts_exhausted`, `lost_worker`, `unknown_step`, `workflow_error`,
+  `nondeterministic`, or for a step only, `cancelled`.
+- **A run that hasn't finished can be cancelled.** It becomes `cancelled` at
+  once, in one transaction, and its code is never run again. Its steps are
+  stopped as when a run ends by itself: one that was running becomes `failed`
+  with the reason `cancelled`, and the rest `skipped`.
+- **A cancelled run isn't a failed run.** `cancelled` is a status of its own,
+  with no failure reason.
+- **A worker still running a step of a cancelled run can't save its result.**
+  Its next heartbeat fails, the step's `abortSignal` fires, and what it returns
+  is refused.
+- **A run that has finished can't be cancelled.** Nothing changes.
+- **A cancelled run can be resumed,** like a failed one.
 - **A failed run can be resumed if a fix could cure it.** Redriving a run that
   failed with `attempts_exhausted`, `lost_worker`, `unknown_step`,
   `workflow_error` or `nondeterministic` makes it `queued` again, as the same
@@ -146,6 +159,9 @@ once.
   as a number, so one can't be lost.
 - **Runs of different groups never wait for each other,** and a run whose key
   is `null` is in no group.
+- **A cancelled run gives up its slot at once,** to the oldest waiting run.
+- **A run cancelled while it waits is never started,** even when its group's
+  slot comes free at the same moment.
 - **A redriven run goes back in line.** It gave up its slot when it failed, and
   waits if its group is full by then.
 - **A run keeps the key and limit it started with.** Changing a workflow's
@@ -172,8 +188,11 @@ once.
 - **A time limit is a timer in the worker.** A worker that has died, or whose
   event loop is blocked, can't run it. Then the lease is what recovers the
   step.
-- **A run can't be stopped or resumed from outside.** It ends when its code
-  does.
+- **A cancelled run can't clean up after itself.** Its code isn't run again,
+  so nothing undoes the steps that had finished.
+- **A worker hears of a cancel at its next heartbeat,** up to a third of the
+  step's lease later. The run is over at once; the step's code may carry on
+  until then.
 - **A step can't be forced to stop.** A step that is no longer its worker's is
   told through its `abortSignal`, at the worker's next heartbeat. Whether it
   stops early is up to its code; either way its result is refused.

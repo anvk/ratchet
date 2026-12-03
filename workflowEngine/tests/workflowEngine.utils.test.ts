@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { DEFAULT_ENGINE_SETTINGS } from "../src/workflowEngine.constants.ts";
 import {
   assertUnique,
+  canCancel,
   canRedrive,
   retryDelayMs,
   stepDefaults,
@@ -49,7 +50,8 @@ test("stepDefaults picks the step-related settings", () => {
   });
 });
 
-test("canRedrive allows failures that a fix could cure, not decisions or runs that didn't fail", () => {
+test("canRedrive allows cancelled runs and failures that a fix could cure, not decisions or runs still going", () => {
+  assert.equal(canRedrive("cancelled", null), true);
   assert.equal(canRedrive("failed", "attempts_exhausted"), true);
   assert.equal(canRedrive("failed", "lost_worker"), true);
   assert.equal(canRedrive("failed", "unknown_step"), true);
@@ -59,4 +61,12 @@ test("canRedrive allows failures that a fix could cure, not decisions or runs th
   assert.equal(canRedrive("succeeded", null), false);
   assert.equal(canRedrive("running", null), false);
   assert.equal(canRedrive("queued", null), false);
+});
+
+test("canCancel allows any run that hasn't finished", () => {
+  assert.equal(canCancel("queued"), true);
+  assert.equal(canCancel("running"), true);
+  assert.equal(canCancel("succeeded"), false);
+  assert.equal(canCancel("failed"), false);
+  assert.equal(canCancel("cancelled"), false);
 });

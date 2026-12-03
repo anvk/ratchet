@@ -134,6 +134,7 @@ export function createWorkflowEngine({
       }
     },
     redriveRun: (runId) => store.redriveRun({ runId }),
+    cancelRun: (runId) => store.cancelRun({ runId }),
     runWorker: ({ workerId } = {}) =>
       track(
         runWorker({

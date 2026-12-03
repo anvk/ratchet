@@ -71,8 +71,20 @@ export function runsRoutes({
       return sendError({
         reply,
         status: 409,
-        error: "Only a run that failed for a redrivable reason can be redriven",
+        error: "Only a run that was cancelled, or failed for a redrivable reason, can be redriven",
       });
+    }
+    const body: StartRunResponse = { id };
+    return body;
+  });
+
+  app.post("/runs/:id/cancel", async (req, reply) => {
+    const { id } = runParams.parse(req.params);
+    if (!(await getRun(id))) {
+      return sendError({ reply, status: 404, error: "Run not found" });
+    }
+    if (!(await engine.cancelRun(id))) {
+      return sendError({ reply, status: 409, error: "The run has already finished" });
     }
     const body: StartRunResponse = { id };
     return body;

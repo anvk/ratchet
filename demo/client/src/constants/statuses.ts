@@ -10,6 +10,7 @@ export const RUN_STATUS_LABELS: Record<WorkflowRunStatus, string> = {
   running: "Running",
   succeeded: "Passed",
   failed: "Failed",
+  cancelled: "Cancelled",
 };
 
 /**
@@ -36,6 +37,7 @@ export const FAILURE_REASON_LABELS: Record<FailureReason, string> = {
   unknown_step: "The workflow no longer asks for this step",
   nondeterministic: "The workflow took a different path",
   workflow_error: "Error in the workflow's code",
+  cancelled: "Cut off when its run ended",
 };
 
 /** Pill colours for run statuses. */
@@ -44,6 +46,7 @@ export const RUN_STATUS_TONES: Record<WorkflowRunStatus, PillTone> = {
   running: "blue",
   succeeded: "green",
   failed: "red",
+  cancelled: "grey",
 };
 
 /** Pill colours for step statuses, matching the step cards on the diagram. */
