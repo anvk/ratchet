@@ -6,4 +6,6 @@ export const REFETCH_INTERVAL_MS = {
   run: 500,
   /** One run's event history, until the run finishes. */
   runEvents: 500,
+  /** The schedules list. */
+  schedules: 5000,
 } as const;
