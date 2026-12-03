@@ -68,6 +68,7 @@ export function fakeStore({
     },
     sweepExpiredLeases: async () => 0,
     redriveRun: async () => false,
+    cancelRun: async () => false,
     close: async () => {
       calls.closed++;
     },

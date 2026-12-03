@@ -434,9 +434,11 @@ test("a marked run that another transaction holds is waited for, not missed", as
   await db.deleteFrom("workflow_runs").where("id", "=", runId).execute();
 });
 
-test("when a workflow returns, a step it started without waiting for is skipped, told, and its result refused", async () => {
+test("when a workflow returns, a step still running is cancelled, told, and its result refused", async () => {
   let release = () => {};
   const released = new Promise<void>((resolve) => (release = resolve));
+  let slowStarted = () => {};
+  const slowRunning = new Promise<void>((resolve) => (slowStarted = resolve));
   let slowSignal: AbortSignal | undefined;
   const impatient = defineWorkflow({
     name: "fn-impatient",
@@ -448,11 +450,13 @@ test("when a workflow returns, a step it started without waiting for is skipped,
         "slow",
         (step) => {
           slowSignal = step.abortSignal;
+          slowStarted();
           return released.then(() => "slow");
         },
         { leaseMs: 150 },
       );
-      const quick = await ctx.step("quick", () => "quick");
+      // Finishes once the slow one is under way, so the run ends while it runs.
+      const quick = await ctx.step("quick", () => slowRunning.then(() => "quick"));
       void slow;
       return quick;
     },
@@ -472,7 +476,9 @@ test("when a workflow returns, a step it started without waiting for is skipped,
     assert.deepEqual(run.output, "quick");
     const steps = Object.fromEntries((await stepRows(runId)).map((step) => [step.name, step]));
     assert.equal(steps.quick.status, "succeeded");
-    assert.equal(steps.slow.status, "skipped");
+    assert.equal(steps.slow.status, "failed");
+    assert.equal(steps.slow.failure_reason, "cancelled");
+    assert.equal(steps.slow.error, "Its run finished without it");
 
     // Its worker's next heartbeat finds the step is no longer its own.
     await sleep(300);
@@ -482,7 +488,7 @@ test("when a workflow returns, a step it started without waiting for is skipped,
     release();
     await sleep(200);
     const after = Object.fromEntries((await stepRows(runId)).map((step) => [step.name, step]));
-    assert.equal(after.slow.status, "skipped");
+    assert.equal(after.slow.status, "failed");
     assert.equal(after.slow.output, null);
     assert.equal((await eventsOf(runId, "step_succeeded")).length, 1);
   } finally {

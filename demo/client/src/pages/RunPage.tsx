@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { canRedrive } from "@ratchet/engine/utils";
+import { canCancel, canRedrive } from "@ratchet/engine/utils";
+import { useCancelRun } from "../hooks/mutations/useCancelRun";
 import { useRedriveRun } from "../hooks/mutations/useRedriveRun";
 import { useRun } from "../hooks/queries/useRun";
 import { useRunEvents } from "../hooks/queries/useRunEvents";
@@ -81,6 +82,7 @@ export function RunPage() {
   const finished = data ? isRunFinished(data.run.status) : false;
   const { data: events } = useRunEvents({ id, finished, enabled: !!data });
   const redrive = useRedriveRun({ id });
+  const cancel = useCancelRun({ id });
 
   if (error) {
     return (
@@ -132,10 +134,22 @@ export function RunPage() {
               Resume run
             </Button>
           )}
+          {canCancel(run.status) && (
+            <Button
+              disabled={cancel.isPending}
+              onClick={() => cancel.mutate()}
+              title="Stops the run now. A step that is running is cut off and its result is thrown away."
+            >
+              Cancel run
+            </Button>
+          )}
         </div>
       </div>
       {redrive.error && (
         <ErrorMessage>Could not resume this run: {redrive.error.message}</ErrorMessage>
+      )}
+      {cancel.error && (
+        <ErrorMessage>Could not cancel this run: {cancel.error.message}</ErrorMessage>
       )}
       {run.workflow_description && (
         <p className="mt-0.5 mb-4 text-muted">{run.workflow_description}</p>

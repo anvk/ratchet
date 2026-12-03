@@ -158,7 +158,7 @@ test("a redriven run is queued again, with only its succeeded steps, until a wor
   await advanceAll([stuck]);
   const { first } = await claimAll([stuck], "by-hand");
   await store.completeStep({ claim: first, output: 1, claimNext: false, defaults, advance });
-  // "fails" fails for good while "beside" is still running, so that one is skipped.
+  // "fails" fails for good while "beside" is still running, so that one is cancelled.
   const { fails } = await claimAll([stuck], "by-hand");
   await store.failStep({ claim: fails, error: "Down", final: null, defaults, advance });
   assert.deepEqual(
@@ -166,7 +166,7 @@ test("a redriven run is queued again, with only its succeeded steps, until a wor
     [
       { name: "first", status: "succeeded" },
       { name: "fails", status: "failed" },
-      { name: "beside", status: "skipped" },
+      { name: "beside", status: "failed" },
     ],
   );
 
@@ -178,7 +178,7 @@ test("a redriven run is queued again, with only its succeeded steps, until a wor
   assert.deepEqual(
     (await stepRows(runId)).map(({ name, status }) => ({ name, status })),
     [{ name: "first", status: "succeeded" }],
-    "the failed and the skipped step are gone until the workflow asks again",
+    "the failed and the cancelled step are gone until the workflow asks again",
   );
 
   // The workflow's code runs again and asks for both afresh.

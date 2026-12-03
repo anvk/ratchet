@@ -9,7 +9,8 @@ CREATE TYPE workflow_run_status AS ENUM (
   'queued',    -- created or redriven, and its code hasn't run since
   'running',
   'succeeded',
-  'failed'
+  'failed',
+  'cancelled'  -- stopped on purpose, by cancelRun
 );
 
 CREATE TYPE step_run_status AS ENUM (
@@ -17,7 +18,7 @@ CREATE TYPE step_run_status AS ENUM (
   'running',
   'succeeded',
   'failed',
-  'skipped'    -- asked for, but its run finished before it did
+  'skipped'    -- asked for, but its run finished before it was started
 );
 
 -- Why a step, and so its run, failed. Statuses say what can happen next, and
@@ -28,7 +29,8 @@ CREATE TYPE failure_reason AS ENUM (
   'lost_worker',        -- it kept losing its worker until it ran out of attempts
   'unknown_step',       -- the workflow's code never asked for the step when a worker went to run it
   'nondeterministic',   -- the workflow didn't take the path its saved steps say it took before
-  'workflow_error'      -- the workflow's own code threw an error that wasn't a step's
+  'workflow_error',     -- the workflow's own code threw an error that wasn't a step's
+  'cancelled'           -- a step only: it was running when its run was cancelled or finished without it
 );
 
 -- One row per version of a workflow, saved by sync. A workflow is code, so

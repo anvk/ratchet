@@ -227,7 +227,7 @@ Why refused? Saving a result uses the same ownership check as a heartbeat: the s
 
 That's why `score-risk` sets `leaseMs: 10_000`: a normal risk check blocks for 3 to 4.5 seconds, so 10 seconds leaves room for that while still recovering a stuck one quickly.
 
-**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 14).
+**What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 15).
 
 The orchestrator never runs your code. It only moves steps back to `ready`.
 
@@ -263,14 +263,14 @@ receive-payment   ✅ succeeded
 validate-account  ✅ succeeded
 screen-sanctions  ❌ failed: "Sanctions list match"
                   → the function threw, so the run failed
-score-risk        – skipped, if it was still running: the run is over
+score-risk        ❌ failed (cancelled), if it was still running: the run is over
 ```
 
 `post-ledger` isn't in the list at all. The function never got that far, so the step was never asked for.
 
 **A function can catch a failure.** If `run` wraps a step in `try`/`catch`, point 5 doesn't happen: the function carries on and asks for whatever it wants next, such as a step that undoes earlier work. The run only fails if the function itself throws.
 
-**A run lasts exactly as long as its function.** When the function returns or throws, the run is over. Any step it asked for that hasn't finished becomes **`skipped`**. One that was still running finds out at its next heartbeat, and its result is refused.
+**A run lasts exactly as long as its function.** When the function returns or throws, the run is over. Any step it asked for that hasn't finished is stopped. One that hadn't started becomes **`skipped`**. One that was still running becomes **`failed`**, with the reason `cancelled`: its worker finds out at its next heartbeat, and its result is refused.
 
 **Steps side by side.** The payment asks for `score-risk` and `screen-sanctions` in one `Promise.all`, without waiting in between. One replay asks for both, so both become **`ready`** together, and two workers can take one each. Nothing was declared: the function just didn't wait.
 
@@ -349,6 +349,7 @@ It's only offered for the reasons a fix can cure, not `non_retryable`: asking ag
 | `unknown_step`       | The worker's code never asked for the step it had claimed        | The code changed without a new `version`                                         |
 | `workflow_error`     | The function itself threw, or gave a step a bad name or settings | Fix the workflow's code                                                          |
 | `nondeterministic`   | The function took a different path than its saved steps show     | The code changed without a new `version`, or decides on something outside a step |
+| `cancelled`          | A step only: it was running when its run ended or was cancelled  | Nothing: the run's own status says what happened to the run                      |
 
 The dashboard shows the reason next to the Failed badge.
 
@@ -389,7 +390,38 @@ Try the **Payments from one account (one at a time)** preset: press **Start run*
 
 ---
 
-## 13. Claim order: which step a worker picks next
+## 13. Cancelling a run
+
+Sometimes you want a run to stop: it was started by mistake, or it is taking too long and holding its group's slot (section 12). `cancelRun` (the **Cancel run** button on the run page) stops any run that hasn't finished, in one transaction:
+
+- the run becomes **`cancelled`**, and loses its mark, so no worker runs its function again;
+- a step that's `running` becomes `failed`, with the reason `cancelled`;
+- steps that are `ready` become `skipped`;
+- if the run held its group's slot, the slot goes to the next waiting run.
+
+```
+receive-payment   ✅ succeeded
+validate-account  ✅ succeeded
+score-risk        ❌ failed (cancelled)     it was running
+screen-sanctions  – skipped                 it was ready, nobody had claimed it
+                                            → run_cancelled
+```
+
+This is the same thing that happens to unfinished steps when a function ends by itself (section 10). A cancel is that ending, asked for from outside.
+
+**Cancelled isn't failed.** Nothing went wrong, so the run has its own status and no `failure_reason`, and the dashboard counts it in its own tab.
+
+**The function isn't told.** A cancel ends the run at once. The function doesn't get a chance to catch anything or to undo earlier steps, the way it can when a step fails. If a cancelled payment was half done, that is for whoever cancelled it to deal with.
+
+**How the worker finds out.** Nothing is sent to the worker running the cut-off step. Its step is no longer `running`, so its next heartbeat fails (section 8), which fires the step's `abortSignal`, and whatever the step returns is refused. The run is over the moment you cancel; the worker hears within a third of the step's lease.
+
+**A run that is waiting for a slot** can be cancelled too. It never gets the slot: when one comes free, it goes to the next run in line.
+
+**Changing your mind.** A cancelled run can be resumed with **Resume run** (section 11), like a failed one. It keeps the steps that succeeded and asks for the rest again.
+
+---
+
+## 14. Claim order: which step a worker picks next
 
 When several steps are ready, which one does a worker take? That's the `claimOrder` setting (`demo/workflows/engine.ts`):
 
@@ -401,7 +433,7 @@ Every step is still saved separately in all three modes. `sticky` is only a pref
 
 ---
 
-## 14. Idempotency keys: protecting against duplicates
+## 15. Idempotency keys: protecting against duplicates
 
 Leases and retries both mean a step can run **more than once**: in the freeze example, worker-3 really did compute the risk score, and its work was thrown away. If a step does something with side effects and then fails, or its worker crashes before saving, the next attempt does it again. So steps run **at least once**, and any step with side effects must be safe to repeat.
 
@@ -427,7 +459,7 @@ The run would even show **Passed**. Nothing would look wrong.
 
 ---
 
-## 15. Shutting down gracefully
+## 16. Shutting down gracefully
 
 When you press Ctrl+C on a worker (`closeOnSignals`):
 
@@ -437,7 +469,7 @@ When you press Ctrl+C on a worker (`closeOnSignals`):
 
 ---
 
-## 16. The store interface: why Postgres is swappable
+## 17. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -451,13 +483,13 @@ interface WorkflowStore {
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same ten methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same eleven methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
 ---
 
-## 17. The whole picture
+## 18. The whole picture
 
 ```
  Dashboard ──HTTP──▶ API ──startRun──▶ ┌──────────── Postgres ────────────┐
@@ -478,6 +510,7 @@ The store has rows but not your code, so the methods that advance a run are hand
 
 ## What it doesn't handle
 
+- **A cancelled run can't clean up after itself.** Its function isn't run again, so nothing undoes the steps that had finished.
 - **A step that ignores its `abortSignal` keeps running after its time limit.** Its result is thrown away, but the work it does in the meantime still happens.
 - **The engine doesn't know a workflow's shape.** It learns each step when the function asks for it. The diagram in the demo's dashboard is drawn from a description each demo workflow writes by hand, next to its code.
 

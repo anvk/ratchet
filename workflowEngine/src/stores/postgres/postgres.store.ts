@@ -97,8 +97,11 @@ async function slotsInUse({ trx, key }: { trx: Tx; key: string }): Promise<numbe
 /**
  * Gives free slots in a group to its waiting runs, oldest first, for as long
  * as there are both. A run given a slot is marked, so a worker runs its code.
- * Until then nothing about a waiting run can change: it has no step to claim
- * and no worker looks at it. Call it with the group locked.
+ * Call it with the group locked.
+ *
+ * The one thing that can happen to a waiting run meanwhile is a cancel, which
+ * holds the run's lock but not the group's. So giving the slot waits for that
+ * cancel, finds the run is no longer waiting, and moves on to the next.
  */
 async function admitWaitingRuns({ trx, key }: { trx: Tx; key: string }) {
   for (;;) {
@@ -115,11 +118,13 @@ async function admitWaitingRuns({ trx, key }: { trx: Tx; key: string }) {
     if (!next) return;
     if ((await slotsInUse({ trx, key })) >= next.concurrency_limit!) return;
 
-    await trx
+    const admitted = await trx
       .updateTable("workflow_runs")
       .set({ admitted_at: sql<Date>`clock_timestamp()` })
       .where("id", "=", next.id)
-      .execute();
+      .where("finished_at", "is", null)
+      .executeTakeFirst();
+    if (admitted.numUpdatedRows !== 1n) continue;
     await emit({ trx, runId: next.id, type: "run_admitted" });
     await markForAdvance({ trx, runId: next.id });
   }
@@ -396,22 +401,64 @@ async function lockRun({ trx, runId }: { trx: Tx; runId: string }) {
 }
 
 /**
- * Skips every step of a run that hasn't finished. One that was still running
- * is no longer `running` here, so its worker's next heartbeat fails and its
- * result is refused when it comes. Call it with the run locked.
+ * Stops every step of a run that hasn't finished, because the run has. A step
+ * that hadn't started is skipped. One that was running fails with the reason
+ * `cancelled` and `error` as its message: it is no longer `running`, so its
+ * worker's next heartbeat fails and its result is refused when it comes. Call
+ * it with the run locked.
+ *
+ * One statement, deciding per row. A claim locks its step without the run's
+ * lock, so a step can go from ready to running while this waits for it; the
+ * row is then read again, and treated as the running step it now is.
  */
-async function skipUnfinishedSteps({ trx, runId }: { trx: Tx; runId: string }) {
+async function stopUnfinishedSteps({
+  trx,
+  runId,
+  error,
+}: {
+  trx: Tx;
+  runId: string;
+  error: string;
+}) {
   const steps = await trx
     .updateTable("step_runs")
-    .set({ status: "skipped", finished_at: sql<Date>`now()`, lease_expires_at: null })
+    .set({
+      status: sql`CASE WHEN status = 'running' THEN 'failed' ELSE 'skipped' END::step_run_status`,
+      failure_reason: sql`CASE WHEN status = 'running' THEN 'cancelled' END::failure_reason`,
+      error: sql`CASE WHEN status = 'running' THEN ${error} ELSE error END`,
+      finished_at: sql<Date>`now()`,
+      lease_expires_at: null,
+    })
     .where("run_id", "=", runId)
     .where("status", "in", ["ready", "running"])
-    .returning(["name", "position"])
+    .returning(["name", "position", "status", "attempt", "worker_id"])
     .execute();
   steps.sort((a, b) => a.position - b.position);
   for (const step of steps) {
-    await emit({ trx, runId, type: "step_skipped", stepName: step.name });
+    if (step.status === "skipped") {
+      await emit({ trx, runId, type: "step_skipped", stepName: step.name });
+    } else {
+      await emit({
+        trx,
+        runId,
+        type: "step_failed",
+        stepName: step.name,
+        attempt: step.attempt,
+        workerId: step.worker_id ?? undefined,
+        detail: { error, failureReason: "cancelled" },
+      });
+    }
   }
+}
+
+/**
+ * Lets the waiting runs of a group take the slot a run has just given up, if
+ * the run was in a group. Call it with the run locked.
+ */
+async function giveUpSlot({ trx, key }: { trx: Tx; key: string | null }) {
+  if (key === null) return;
+  await lockGroup({ trx, key });
+  await admitWaitingRuns({ trx, key });
 }
 
 /**
@@ -426,7 +473,7 @@ async function skipUnfinishedSteps({ trx, runId }: { trx: Tx; runId: string }) {
  *   the reason the decision gives.
  *
  * A run lasts exactly as long as its code. When it finishes either way, every
- * step that hasn't finished is skipped, and if the run is in a concurrency
+ * step that hasn't finished is stopped, and if the run is in a concurrency
  * group, its slot goes to the group's oldest waiting run.
  *
  * A run that has already finished is left alone.
@@ -487,7 +534,7 @@ async function applyAdvance({
     return readied;
   }
 
-  await skipUnfinishedSteps({ trx, runId });
+  await stopUnfinishedSteps({ trx, runId, error: "Its run finished without it" });
   if (decision.kind === "completed") {
     await trx
       .updateTable("workflow_runs")
@@ -518,10 +565,7 @@ async function applyAdvance({
       detail: { step: decision.step, error: decision.error, failureReason: decision.reason },
     });
   }
-  if (run.concurrency_key !== null) {
-    await lockGroup({ trx, key: run.concurrency_key });
-    await admitWaitingRuns({ trx, key: run.concurrency_key });
-  }
+  await giveUpSlot({ trx, key: run.concurrency_key });
   return [];
 }
 
@@ -836,13 +880,13 @@ async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Pro
 }
 
 /**
- * Resumes a run that failed for a redrivable reason, and returns whether it
- * did. Steps that succeeded keep their outputs and never run again. Every
+ * Resumes a run that was cancelled or failed for a redrivable reason, and
+ * returns whether it did. Steps that succeeded keep their outputs and never run again. Every
  * other step is deleted, and the run is queued and marked: when its code runs
  * again it gets the saved outputs back, reaches the point where it stopped, and
  * asks for the missing steps afresh, exactly as on a first run.
  *
- * A run in a concurrency group gave up its slot when it failed. It goes back
+ * A run in a concurrency group gave up its slot when it finished. It goes back
  * in line as a newly started run would, and waits if the group is full.
  *
  * Deleting is safe against a worker still holding one of those steps. Its
@@ -882,6 +926,39 @@ async function redriveRun({ runId }: { runId: string }): Promise<boolean> {
   });
 }
 
+/**
+ * Stops a run that hasn't finished, and returns whether it did. The run is
+ * `cancelled` at once and unmarked, so its workflow's code is never run again.
+ * Its steps are stopped as when a run finishes by itself: a worker still
+ * running one hears at its next heartbeat, and its result is refused.
+ *
+ * Only a run that held a slot in its group hands one on. A run cancelled while
+ * it waited for a slot frees nothing, and must not take the group's lock: a
+ * transaction giving out slots holds that lock while it waits for this run's.
+ */
+async function cancelRun({ runId }: { runId: string }): Promise<boolean> {
+  return db.transaction().execute(async (trx) => {
+    // Lock and read in one query: lockRun throws when the row is missing.
+    const run = await trx
+      .selectFrom("workflow_runs")
+      .select(["finished_at", "concurrency_key", "admitted_at"])
+      .where("id", "=", runId)
+      .forNoKeyUpdate()
+      .executeTakeFirst();
+    if (!run || run.finished_at !== null) return false;
+
+    await stopUnfinishedSteps({ trx, runId, error: "Its run was cancelled" });
+    await trx
+      .updateTable("workflow_runs")
+      .set({ status: "cancelled", finished_at: sql<Date>`now()`, advance_at: null })
+      .where("id", "=", runId)
+      .execute();
+    await emit({ trx, runId, type: "run_cancelled" });
+    if (run.admitted_at !== null) await giveUpSlot({ trx, key: run.concurrency_key });
+    return true;
+  });
+}
+
 export function createPostgresStore(): WorkflowStore {
   return {
     syncWorkflows,
@@ -893,6 +970,7 @@ export function createPostgresStore(): WorkflowStore {
     extendLease,
     sweepExpiredLeases,
     redriveRun,
+    cancelRun,
     close: () => db.destroy(),
   };
 }

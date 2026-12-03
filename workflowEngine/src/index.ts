@@ -33,7 +33,7 @@ export type {
 } from "./workflowEngine.types.ts";
 export { advance, locate } from "./workflowEngine.replay.ts";
 export { closeOnSignals, createWorkflowEngine, defineWorkflow } from "./workflowEngine.ts";
-export { canRedrive } from "./workflowEngine.utils.ts";
+export { canCancel, canRedrive } from "./workflowEngine.utils.ts";
 export {
   NonRetryableError,
   StepFailedError,

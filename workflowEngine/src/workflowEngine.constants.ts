@@ -17,12 +17,17 @@ const workflowRunStatuses: Record<WorkflowRunStatus, true> = {
   running: true,
   succeeded: true,
   failed: true,
+  cancelled: true,
 };
 
 export const WORKFLOW_RUN_STATUSES = Object.keys(workflowRunStatuses) as WorkflowRunStatus[];
 
 /** Statuses a run only leaves if it is redriven. */
-export const FINISHED_RUN_STATUSES: readonly WorkflowRunStatus[] = ["succeeded", "failed"];
+export const FINISHED_RUN_STATUSES: readonly WorkflowRunStatus[] = [
+  "succeeded",
+  "failed",
+  "cancelled",
+];
 
 /**
  * Failures worth resuming once the cause is fixed: a service that was down, a
