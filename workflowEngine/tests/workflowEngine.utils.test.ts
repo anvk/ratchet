@@ -3,7 +3,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_ENGINE_SETTINGS } from "../src/workflowEngine.constants.ts";
-import { assertUnique, retryDelayMs, stepDefaults } from "../src/workflowEngine.utils.ts";
+import {
+  assertUnique,
+  canRedrive,
+  retryDelayMs,
+  stepDefaults,
+} from "../src/workflowEngine.utils.ts";
 
 test("assertUnique accepts names that are all different", () => {
   assert.doesNotThrow(() => assertUnique(["a", "b", "c"], "workflow"));
@@ -41,4 +46,16 @@ test("stepDefaults picks the step-related settings", () => {
     backoffMs: 1000,
     maxBackoffMs: 30_000,
   });
+});
+
+test("canRedrive allows failures that a fix could cure, not decisions or runs that didn't fail", () => {
+  assert.equal(canRedrive("failed", "attempts_exhausted"), true);
+  assert.equal(canRedrive("failed", "lost_worker"), true);
+  assert.equal(canRedrive("failed", "unknown_step"), true);
+  assert.equal(canRedrive("failed", "workflow_error"), true);
+  assert.equal(canRedrive("failed", "nondeterministic"), true);
+  assert.equal(canRedrive("failed", "non_retryable"), false);
+  assert.equal(canRedrive("succeeded", null), false);
+  assert.equal(canRedrive("running", null), false);
+  assert.equal(canRedrive("queued", null), false);
 });

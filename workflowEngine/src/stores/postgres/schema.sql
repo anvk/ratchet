@@ -52,7 +52,7 @@ CREATE TABLE workflow_runs (
   started_at  timestamptz,
   finished_at timestamptz,
   -- Set when something has happened that the workflow's code should see: the
-  -- run was created, or a step failed for good with no worker at hand. A worker
+  -- run was created or redriven, or a step failed for good with no worker at hand. A worker
   -- with the run's version runs the code again and clears it.
   advance_at  timestamptz,
   -- What the workflow's code returned. Null until the run succeeds.

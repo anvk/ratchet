@@ -63,6 +63,7 @@ export function fakeStore({
       return calls.owned;
     },
     sweepExpiredLeases: async () => 0,
+    redriveRun: async () => false,
     close: async () => {
       calls.closed++;
     },

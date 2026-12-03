@@ -305,7 +305,7 @@ While it waits, the step is `ready` with `ready_at` in the future, so no worker 
 
 **Not every error should be retried.** "Insufficient funds" or "Sanctions list match" won't change if you ask again. A step throws a **`NonRetryableError`** for those, and it fails at once. The payment workflow turns every decline from the payment service into one.
 
-**Every step has a limit.** After `maxAttempts` (3 unless the step sets its own), the step fails for good (section 10). Errors and lost leases both use up attempts. Try the **Sanctions vendor down** preset: the vendor times out on all 4 attempts.
+**Every step has a limit.** After `maxAttempts` (3 unless the step sets its own), the step fails for good (section 10). Errors and lost leases both use up attempts. Try the **Sanctions vendor down for 30 seconds** preset: the vendor times out on all 4 attempts.
 
 A step sets its own where the workflow asks for it:
 
@@ -315,12 +315,18 @@ await ctx.step("screen-sanctions", () => screenSanctions(...), { maxAttempts: 4,
 
 **When the orchestrator fails a step.** A step that loses its worker on its last attempt is failed by the orchestrator's sweep, not by a worker. The orchestrator doesn't have your code, so it can't replay the function. It **marks** the run instead, the same mark a new run gets (section 5), and the next free worker advances it.
 
-**A failure says why.** Every failure is final, so the status is just `failed`. The `failure_reason` column on the step and the run says why, and that tells you what to do about it:
+**Resuming a failed run (redrive).** Once you've fixed the cause, you don't have to start again from the beginning. `redriveRun` (the **Resume run** button on the run page) puts the same run back to `running`. It keeps every step that succeeded, **deletes** the ones that didn't, and marks the run. A worker then replays the function: the saved results come straight back, the function reaches the point where it stopped, and it asks for the missing steps as if for the first time. So a resumed step is a new row with a fresh set of attempts.
+
+Nothing is lost by deleting: the events table still has every earlier attempt. And it is safe against a worker that somehow still holds one of the old steps, because the row its claim points at is gone, so its heartbeat fails and its result is refused.
+
+It's only offered for the reasons a fix can cure, not `non_retryable`: asking again won't change a decision. Try **Sanctions vendor down for 30 seconds**: the run fails as "Out of attempts"; wait for the half minute to pass, press **Resume run**, and the payment goes through without receiving or validating it again.
+
+**A failure says why.** Every failure is final unless the run is redriven, so the status is just `failed`. The `failure_reason` column on the step and the run says why, and that tells you what to do about it:
 
 | `failure_reason`     | What happened                                                    | What to do                                                                       |
 | -------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------- |
 | `non_retryable`      | A step, or the function, threw a `NonRetryableError`             | Nothing to fix: it was a decision                                                |
-| `attempts_exhausted` | A step kept throwing until it ran out of attempts                | Fix the cause (a vendor outage, a bug), then start a new run                     |
+| `attempts_exhausted` | A step kept throwing until it ran out of attempts                | Fix the cause (a vendor outage, a bug), then redrive the run                     |
 | `lost_worker`        | A step kept losing its worker until it ran out of attempts       | Find what kills or stalls the worker                                             |
 | `unknown_step`       | The worker's code never asked for the step it had claimed        | The code changed without a new `version`                                         |
 | `workflow_error`     | The function itself threw, or gave a step a bad name or settings | Fix the workflow's code                                                          |
@@ -388,11 +394,11 @@ interface WorkflowStore {
   advanceRun(...)     claimStep(...)
   completeStep(...)   failStep(...)
   extendLease(...)    sweepExpiredLeases()
-  close()
+  redriveRun(...)     close()
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same nine methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same ten methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
@@ -419,7 +425,6 @@ The store has rows but not your code, so the methods that advance a run are hand
 
 ## What it doesn't handle
 
-- **A failed run stays failed.** After fixing what broke it, you start a new run; a failed one can't be carried on from where it stopped.
 - **A step can run for as long as it likes.** Nothing cuts off an attempt that never returns, as long as its worker keeps sending heartbeats.
 - **The engine doesn't know a workflow's shape.** It learns each step when the function asks for it. The diagram in the demo's dashboard is drawn from a description each demo workflow writes by hand, next to its code.
 

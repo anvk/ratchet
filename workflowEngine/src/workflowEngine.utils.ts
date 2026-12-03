@@ -1,3 +1,11 @@
+// Safe to import in a browser: this file only imports constants and types. The
+// client uses it through "@ratchet/engine/utils".
+
+import {
+  REDRIVABLE_FAILURE_REASONS,
+  type FailureReason,
+  type WorkflowRunStatus,
+} from "./workflowEngine.constants.ts";
 import type { StepDefaults } from "./workflowEngine.types.ts";
 
 /** Throws if a name appears more than once. `what` labels the error message. */
@@ -31,4 +39,13 @@ export function retryDelayMs({
 export function stepDefaults(settings: StepDefaults): StepDefaults {
   const { leaseMs, maxAttempts, backoffMs, maxBackoffMs } = settings;
   return { leaseMs, maxAttempts, backoffMs, maxBackoffMs };
+}
+
+/** Whether a run can be resumed: one that failed in a way that redriving it could fix. */
+export function canRedrive(status: WorkflowRunStatus, failureReason: FailureReason | null) {
+  return (
+    status === "failed" &&
+    failureReason !== null &&
+    REDRIVABLE_FAILURE_REASONS.includes(failureReason)
+  );
 }

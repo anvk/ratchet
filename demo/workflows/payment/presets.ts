@@ -13,7 +13,11 @@ export const presets: Preset<PaymentInput>[] = [
     input: { forceOutcome: "clear", overloadRisk: true },
   },
   { label: "Flaky sanctions vendor", input: { forceOutcome: "clear", vendorTimeouts: 2 } },
-  // Times out on all 4 attempts screen-sanctions gets, so the run gives up.
-  { label: "Sanctions vendor down", input: { forceOutcome: "clear", vendorTimeouts: 4 } },
+  // Every call times out for half a minute, which outlasts the 4 attempts
+  // screen-sanctions gets, so the run gives up. Resume it after that.
+  {
+    label: "Sanctions vendor down for 30 seconds",
+    input: { forceOutcome: "clear", vendorDownMs: 30_000 },
+  },
   { label: "Ledger write times out", input: { forceOutcome: "clear", ledgerTimeout: true } },
 ];

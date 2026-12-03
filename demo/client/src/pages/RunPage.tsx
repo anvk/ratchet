@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { canRedrive } from "@ratchet/engine/utils";
+import { useRedriveRun } from "../hooks/mutations/useRedriveRun";
 import { useRun } from "../hooks/queries/useRun";
 import { useRunEvents } from "../hooks/queries/useRunEvents";
 import { isRunFinished } from "../utils/runs";
@@ -7,6 +9,7 @@ import type { Step } from "@ratchet/api/types";
 import { FAILURE_REASON_LABELS } from "../constants/statuses";
 import { diagramSteps, stepDisplayStatus, unreachedLabel, type DiagramStep } from "../utils/steps";
 import { FlowDiagram } from "../components/FlowDiagram";
+import { Button } from "../components/Button";
 import { Elapsed } from "../components/Elapsed";
 import { EventPill } from "../components/EventPill";
 import { StatusBadge } from "../components/StatusBadge";
@@ -77,6 +80,7 @@ export function RunPage() {
   const { data, error } = useRun({ id });
   const finished = data ? isRunFinished(data.run.status) : false;
   const { data: events } = useRunEvents({ id, finished, enabled: !!data });
+  const redrive = useRedriveRun({ id });
 
   if (error) {
     return (
@@ -118,8 +122,21 @@ export function RunPage() {
           <span className="font-mono text-[13px]">
             <Elapsed start={run.started_at} end={run.finished_at} />
           </span>
+          {canRedrive(run.status, run.failure_reason) && (
+            <Button
+              variant="primary"
+              disabled={redrive.isPending}
+              onClick={() => redrive.mutate()}
+              title="Runs the workflow again from where it stopped. Steps that succeeded keep their results; the rest run again."
+            >
+              Resume run
+            </Button>
+          )}
         </div>
       </div>
+      {redrive.error && (
+        <ErrorMessage>Could not resume this run: {redrive.error.message}</ErrorMessage>
+      )}
       {run.workflow_description && (
         <p className="mt-0.5 mb-4 text-muted">{run.workflow_description}</p>
       )}
