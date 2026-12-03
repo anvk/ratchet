@@ -18,6 +18,8 @@ export const presets: Preset<PaymentInput>[] = [
     input: { forceOutcome: "clear", overloadRisk: true },
   },
   { label: "Flaky sanctions vendor", input: { forceOutcome: "clear", vendorTimeouts: 2 } },
+  // The first call gets no answer, so its time limit cuts it off and it is retried.
+  { label: "Sanctions vendor hangs", input: { forceOutcome: "clear", vendorHangs: 1 } },
   // Every call times out for half a minute, which outlasts the 4 attempts
   // screen-sanctions gets, so the run gives up. Resume it after that.
   {

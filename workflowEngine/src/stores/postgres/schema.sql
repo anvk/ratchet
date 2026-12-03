@@ -103,6 +103,7 @@ CREATE TABLE step_runs (
   lease_ms     int CHECK (lease_ms > 0),
   max_attempts int CHECK (max_attempts > 0),
   backoff_ms   int CHECK (backoff_ms >= 0),
+  timeout_ms   int CHECK (timeout_ms > 0),
   -- How many times the step has been claimed. A late result from an earlier
   -- attempt doesn't match and is refused.
   attempt     int  NOT NULL DEFAULT 0,

@@ -34,7 +34,11 @@ const line = defineWorkflow<LineInput>({
 const advance = advanceFor([line]);
 
 /** An engine with the fixtures and `line`, to start runs the way an application would. */
-const engine = createWorkflowEngine({ workflows: [exclusive, paired, pipeline, line], store });
+const engine = createWorkflowEngine({
+  workflows: [exclusive, paired, pipeline, line],
+  store,
+  settings: { timeoutMs: 60_000 },
+});
 
 before(async () => {
   await startWorkers(4);
@@ -152,7 +156,11 @@ test("a key function that throws starts no run", async () => {
     },
     run: () => null,
   });
-  const pickyEngine = createWorkflowEngine({ workflows: [picky], store });
+  const pickyEngine = createWorkflowEngine({
+    workflows: [picky],
+    store,
+    settings: { timeoutMs: 60_000 },
+  });
   await pickyEngine.sync();
   await assert.rejects(
     pickyEngine.startRun({ workflow: "concurrency-picky", input: {} }),

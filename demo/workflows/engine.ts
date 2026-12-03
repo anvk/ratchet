@@ -19,5 +19,7 @@ export const engine = createWorkflowEngine({
     maxAttempts: 3,
     backoffMs: 1000,
     maxBackoffMs: 30_000,
+    // Required. Steps can set their own timeoutMs; this is the limit for the rest.
+    timeoutMs: 60_000,
   },
 });

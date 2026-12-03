@@ -252,7 +252,7 @@ async function takeStep({
       lease_expires_at: sql<Date>`now() + (coalesce(lease_ms, ${defaults.leaseMs}::int) * interval '1 millisecond')`,
     }))
     .where("id", "=", stepRunId)
-    .returning(["id", "run_id", "name", "attempt", "lease_ms"])
+    .returning(["id", "run_id", "name", "attempt", "lease_ms", "timeout_ms"])
     .executeTakeFirstOrThrow();
 
   await emit({
@@ -277,6 +277,7 @@ async function takeStep({
     stepName: step.name,
     attempt: step.attempt,
     leaseMs: step.lease_ms ?? defaults.leaseMs,
+    timeoutMs: step.timeout_ms ?? defaults.timeoutMs,
     workerId,
     runId: step.run_id,
     workflow: run.workflow,
@@ -476,6 +477,7 @@ async function applyAdvance({
           lease_ms: options.leaseMs ?? null,
           max_attempts: options.maxAttempts ?? null,
           backoff_ms: options.backoffMs ?? null,
+          timeout_ms: options.timeoutMs ?? null,
         })
         .returning("id")
         .executeTakeFirstOrThrow();

@@ -30,6 +30,11 @@ export interface PaymentInput {
    * resume the run once the time has passed and it goes through.
    */
   vendorDownMs?: number;
+  /**
+   * How many attempts of the sanctions check get no answer at all, so the
+   * check waits until its time limit cuts the attempt off.
+   */
+  vendorHangs?: number;
   /** Makes the first ledger write succeed but report a timeout, so it gets retried. */
   ledgerTimeout?: boolean;
   /**
@@ -148,10 +153,14 @@ export default describeWorkflow<PaymentInput>({
               timesOut:
                 step.attempt <= (input.vendorTimeouts ?? 0) ||
                 Date.now() < payment.receivedAt + (input.vendorDownMs ?? 0),
+              hangs: step.attempt <= (input.vendorHangs ?? 0),
+              signal: step.abortSignal,
             }),
           ),
-        // A flaky vendor gets more tries, starting half a second apart.
-        { maxAttempts: 4, backoffMs: 500 },
+        // A flaky vendor gets more tries, starting half a second apart. A
+        // normal check answers within 4 seconds, so 6 seconds only cuts off a
+        // vendor that has stopped answering.
+        { maxAttempts: 4, backoffMs: 500, timeoutMs: 6_000 },
       ),
     ]);
 

@@ -40,11 +40,12 @@ test("retryDelayMs spreads delays by up to 20% either way", () => {
 });
 
 test("stepDefaults picks the step-related settings", () => {
-  assert.deepEqual(stepDefaults(DEFAULT_ENGINE_SETTINGS), {
+  assert.deepEqual(stepDefaults({ ...DEFAULT_ENGINE_SETTINGS, timeoutMs: 60_000 }), {
     leaseMs: 30_000,
     maxAttempts: 3,
     backoffMs: 1000,
     maxBackoffMs: 30_000,
+    timeoutMs: 60_000,
   });
 });
 

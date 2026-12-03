@@ -8,6 +8,11 @@ export interface StepOptions {
   maxAttempts?: number;
   /** The wait before the first retry, doubling for each one after it. */
   backoffMs?: number;
+  /**
+   * How long one attempt may take. Past it, the attempt's abortSignal fires,
+   * its result is no longer waited for, and it fails like one that threw.
+   */
+  timeoutMs?: number;
 }
 
 /** What a step's function receives when it runs. */
@@ -19,9 +24,9 @@ export interface StepRunContext {
   /** The same on every attempt of this step. Pass it to anything with side effects. */
   idempotencyKey: string;
   /**
-   * Fires when the result won't be used: the step was given to another worker,
-   * or its run finished without it. Only a request to stop early; the store
-   * refusing the result is the guarantee.
+   * Fires when the result won't be used: the attempt ran past its time limit,
+   * the step was given to another worker, or its run finished without it. Only
+   * a request to stop early: a result that comes anyway is discarded.
    */
   abortSignal: AbortSignal;
 }
@@ -185,6 +190,8 @@ export interface Claim {
   attempt: number;
   /** The lease this claim was given, which every heartbeat renews. */
   leaseMs: number;
+  /** How long this attempt may take: the step's own limit, or the engine's. */
+  timeoutMs: number;
   workerId: string;
   runId: string;
   /** The workflow's name, not its id. */
@@ -330,13 +337,15 @@ export type FinalFailure = Extract<FailureReason, "non_retryable" | "unknown_ste
 
 /**
  * The engine-wide values for whatever a step doesn't set itself. The store needs
- * them to set leases, schedule retries and cap attempts.
+ * them to set leases, schedule retries, cap attempts and tell a worker a
+ * step's time limit.
  */
 export interface StepDefaults {
   leaseMs: number;
   maxAttempts: number;
   backoffMs: number;
   maxBackoffMs: number;
+  timeoutMs: number;
 }
 
 /** How an engine instance behaves. */
@@ -359,7 +368,17 @@ export interface WorkflowEngineSettings {
   backoffMs: number;
   /** The longest a retry ever waits, however many attempts came before. */
   maxBackoffMs: number;
+  /**
+   * How long one attempt of a step may take, for steps that don't set their
+   * own. See StepOptions.timeoutMs. It has no default: createWorkflowEngine
+   * must be given one, so every step has a limit.
+   */
+  timeoutMs: number;
 }
+
+/** The settings createWorkflowEngine takes: timeoutMs, and any others to change from their defaults. */
+export type WorkflowEngineSettingsInput = Partial<WorkflowEngineSettings> &
+  Pick<WorkflowEngineSettings, "timeoutMs">;
 
 /** A running configuration of the engine: its workflows, its storage and its settings. */
 export interface WorkflowEngine {

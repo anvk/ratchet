@@ -75,7 +75,7 @@ async function workUntilFinished(definitions: WorkflowDefinition[], runId: strin
   const engine = createWorkflowEngine({
     workflows: definitions,
     store: { ...store, close: async () => {} },
-    settings: { pollMs: 5, backoffMs: 10 },
+    settings: { timeoutMs: 60_000, pollMs: 5, backoffMs: 10 },
   });
   const worker = engine.runWorker({ workerId: "redrive-worker" });
   try {

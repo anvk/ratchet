@@ -37,8 +37,8 @@ export function retryDelayMs({
 
 /** The parts of an engine's settings that apply to steps which don't set their own. */
 export function stepDefaults(settings: StepDefaults): StepDefaults {
-  const { leaseMs, maxAttempts, backoffMs, maxBackoffMs } = settings;
-  return { leaseMs, maxAttempts, backoffMs, maxBackoffMs };
+  const { leaseMs, maxAttempts, backoffMs, maxBackoffMs, timeoutMs } = settings;
+  return { leaseMs, maxAttempts, backoffMs, maxBackoffMs, timeoutMs };
 }
 
 /** Whether a run can be resumed: one that failed in a way that redriving it could fix. */

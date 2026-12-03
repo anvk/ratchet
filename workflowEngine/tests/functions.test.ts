@@ -31,7 +31,7 @@ const engineFor = (definitions: WorkflowDefinition[]) =>
   createWorkflowEngine({
     workflows: definitions,
     store: { ...store, close: async () => {} },
-    settings: { pollMs: 5, backoffMs: 10 },
+    settings: { timeoutMs: 60_000, pollMs: 5, backoffMs: 10 },
   });
 
 /** Starts a run of a workflow on workers in this process, waits for it to finish, and stops the workers. */

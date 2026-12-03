@@ -27,6 +27,7 @@ export type {
   WorkflowDefinition,
   WorkflowEngine,
   WorkflowEngineSettings,
+  WorkflowEngineSettingsInput,
   WorkflowFunction,
   WorkflowStore,
 } from "./workflowEngine.types.ts";

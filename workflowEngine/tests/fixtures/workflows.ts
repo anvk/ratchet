@@ -132,5 +132,29 @@ export const exclusive = grouped({ name: "exclusive", limit: 1 });
 /** Runs of one group go two at a time. */
 export const paired = grouped({ name: "paired", limit: 2 });
 
+interface StallingInput {
+  /** How many attempts hang until they are timed out before one answers. */
+  hangAttempts?: number;
+}
+
+/** One step with a time limit, whose first attempts can hang until they are timed out. */
+export const stalling = defineWorkflow<StallingInput>({
+  name: "stalling",
+  version: "1",
+  async run(ctx) {
+    return ctx.step(
+      "call",
+      async (step) => {
+        if (step.attempt <= (ctx.input.hangAttempts ?? 0)) {
+          // Never answers. The longest delay a timer accepts; aborting rejects it.
+          await sleep(2 ** 31 - 1, undefined, { signal: step.abortSignal });
+        }
+        return { attempt: step.attempt };
+      },
+      { timeoutMs: 300, maxAttempts: 3, backoffMs: 20 },
+    );
+  },
+});
+
 /** The workflows the test workers know. */
-export const workflows = [pipeline, slow, flaky, doomed, exclusive, paired];
+export const workflows = [pipeline, slow, flaky, doomed, exclusive, paired, stalling];

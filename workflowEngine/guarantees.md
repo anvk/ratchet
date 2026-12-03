@@ -45,7 +45,8 @@ orchestrator, so they hold while at least one orchestrator is running.
   the code asks for that step, and runs the function given there. If the code
   never asks, the step fails with `unknown_step`.
 - **A step's settings come from where the workflow asks for it.** `leaseMs`,
-  `maxAttempts` and `backoffMs`, each falling back to the engine's.
+  `maxAttempts`, `backoffMs` and `timeoutMs`, each falling back to the
+  engine's.
 
 ## Steps and runs
 
@@ -75,6 +76,14 @@ orchestrator, so they hold while at least one orchestrator is running.
 - **Every step has a limit on attempts.** Its own `maxAttempts`, or the
   engine's default. Errors and lost leases both use up attempts, so a step that
   crashes its worker every time stops too, with `lost_worker`.
+- **Every attempt of a step has a time limit.** The step's own `timeoutMs`, or
+  the engine's, which has no default: an engine can't be created without one.
+  When the limit passes, the worker fires the step's `abortSignal`, stops
+  waiting for it, and records a failed attempt with the error
+  `Timed out after …ms`. It is retried like any other error while the step has
+  attempts left.
+- **What a timed-out attempt returns or throws later is discarded,** and can't
+  crash its worker.
 - **Every failed step and run records why.** `failure_reason` is set exactly
   when the status is `failed` (a database check enforces it): `non_retryable`,
   `attempts_exhausted`, `lost_worker`, `unknown_step`, `workflow_error` or
@@ -153,10 +162,16 @@ once.
   row is new, with its attempts counted from 1. The earlier attempts are only in
   the run's events.
 - **A run that never finishes keeps its group's slot.** The runs waiting behind
-  it wait for as long as it takes.
+  it wait for as long as it takes. Every step has a time limit, but a run as a
+  whole has none.
 - **The engine can't make a step's side effects safe to repeat.** It retries;
   each step has to recognise a repeat itself, with its idempotency key.
-- **A step can run for as long as it likes.** Nothing cuts it off.
+- **A time limit doesn't stop a step's code.** A step that ignores its
+  `abortSignal` carries on in its worker after it has timed out, alongside
+  whatever the worker does next.
+- **A time limit is a timer in the worker.** A worker that has died, or whose
+  event loop is blocked, can't run it. Then the lease is what recovers the
+  step.
 - **A run can't be stopped or resumed from outside.** It ends when its code
   does.
 - **A step can't be forced to stop.** A step that is no longer its worker's is

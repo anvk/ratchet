@@ -39,7 +39,7 @@ running; none of it is needed to use the engine.
 | Path              | What's there                                                                                                                                                                                               |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `workflowEngine/` | Replaying workflow functions, workers, the orchestrator, leases, retries, the registry, and the `WorkflowStore` interface, with Postgres in `src/stores/postgres/`. What it promises is in `guarantees.md` |
-| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers                                                                                                                            |
+| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers. `old/` holds its earlier versions                                                                                         |
 
 **Demo only**
 
@@ -98,8 +98,8 @@ export default defineWorkflow<StockReportInput>({
 - **`fn`** does the work. It gets the step's `attempt`, an `idempotencyKey`
   that is the same on every attempt, and an `abortSignal` that fires when the
   result won't be used.
-- **`options`** are the step's own `leaseMs`, `maxAttempts` and `backoffMs`.
-  Each falls back to the engine's setting.
+- **`options`** are the step's own `leaseMs`, `maxAttempts`, `backoffMs` and
+  `timeoutMs`. Each falls back to the engine's setting.
 - **A step that throws is tried again,** after a wait that doubles each time,
   until it has used its `maxAttempts`. Throw a `NonRetryableError` for a
   decision that asking again won't change, such as a declined payment: the
@@ -152,7 +152,9 @@ import stockReport from "./stockReport.ts";
 export const engine = createWorkflowEngine({
   workflows: [stockReport],
   store: createPostgresStore(), // connects to DATABASE_URL
-  settings: { claimOrder: "sticky" }, // all optional; see WorkflowEngineSettings
+  // timeoutMs, how long one attempt of a step may take, is required. The
+  // rest are optional; see WorkflowEngineSettings.
+  settings: { timeoutMs: 60_000 },
 });
 ```
 

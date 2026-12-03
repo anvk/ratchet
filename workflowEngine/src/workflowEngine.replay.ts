@@ -94,7 +94,7 @@ function problemsWith({ name, options }: { name: string; options: StepOptions })
   const problems: string[] = [];
   const wholeAndAtLeast = (value: number | undefined, least: number) =>
     value === undefined || (Number.isInteger(value) && value >= least);
-  for (const key of ["leaseMs", "maxAttempts"] as const) {
+  for (const key of ["leaseMs", "maxAttempts", "timeoutMs"] as const) {
     if (!wholeAndAtLeast(options[key], 1)) {
       problems.push(`Step ${name} needs a whole, positive ${key}`);
     }
