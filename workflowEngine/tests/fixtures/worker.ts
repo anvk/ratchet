@@ -6,7 +6,7 @@ const engine = createWorkflowEngine({
   workflows,
   store: createPostgresStore(),
   // Short, so tests don't spend their time waiting for a worker to look.
-  settings: { pollMs: 5 },
+  settings: { timeoutMs: 60_000, pollMs: 5 },
 });
 
 closeOnSignals(engine);

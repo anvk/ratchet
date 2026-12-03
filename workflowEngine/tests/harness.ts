@@ -21,12 +21,13 @@ const SCHEMA = fileURLToPath(new URL("../src/stores/postgres/schema.sql", import
 
 export const store = createPostgresStore();
 
-/** Engine defaults for tests that call the store by hand, with a long lease. */
+/** Engine defaults for tests that call the store by hand, with a long lease and time limit. */
 export const defaults: StepDefaults = {
   leaseMs: 60_000,
   maxAttempts: 3,
   backoffMs: 1000,
   maxBackoffMs: 30_000,
+  timeoutMs: 60_000,
 };
 
 /**
@@ -67,7 +68,7 @@ async function resetDatabase() {
 /** Workers are real separate processes, so they compete the way they do in production. */
 export async function startWorkers(count: number) {
   await resetDatabase();
-  await createWorkflowEngine({ workflows, store }).sync();
+  await createWorkflowEngine({ workflows, store, settings: { timeoutMs: 60_000 } }).sync();
   for (let i = 1; i <= count; i++) {
     const worker = spawn(process.execPath, ["--import", "tsx", WORKER], {
       env: { ...process.env, WORKER_ID: `test-worker-${i}` },

@@ -37,8 +37,12 @@ export const REDRIVABLE_FAILURE_REASONS: readonly FailureReason[] = [
   "workflow_error",
 ];
 
-/** The settings an engine uses for anything createWorkflowEngine isn't given. */
-export const DEFAULT_ENGINE_SETTINGS: WorkflowEngineSettings = {
+/**
+ * The settings an engine uses for anything createWorkflowEngine isn't given.
+ * timeoutMs isn't here: how long a step may take depends on what the steps
+ * do, so it must be given.
+ */
+export const DEFAULT_ENGINE_SETTINGS: Omit<WorkflowEngineSettings, "timeoutMs"> = {
   /** An idle worker looks for work four times a second: quick to notice, cheap to ask. */
   pollMs: 250,
   /** After an unexpected error, wait a second so a database outage isn't hammered. */

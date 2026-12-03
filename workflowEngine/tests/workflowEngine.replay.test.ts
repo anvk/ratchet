@@ -276,7 +276,8 @@ test("a step with settings that make no sense fails the run", async () => {
       await Promise.all([
         ctx.step("a", mustNotRun, { maxAttempts: 0 }),
         ctx.step("b", mustNotRun, { backoffMs: -1, leaseMs: 1.5 }),
-        ctx.step("c", mustNotRun, { backoffMs: 0, leaseMs: 1, maxAttempts: 1 }),
+        ctx.step("c", mustNotRun, { backoffMs: 0, leaseMs: 1, maxAttempts: 1, timeoutMs: 1 }),
+        ctx.step("d", mustNotRun, { timeoutMs: 0 }),
       ]);
     }),
   );
@@ -285,7 +286,7 @@ test("a step with settings that make no sense fails the run", async () => {
     kind: "failed",
     reason: "workflow_error",
     error:
-      "Step a needs a whole, positive maxAttempts; Step b needs a whole, positive leaseMs; Step b needs a whole backoffMs of 0 or more",
+      "Step a needs a whole, positive maxAttempts; Step b needs a whole, positive leaseMs; Step b needs a whole backoffMs of 0 or more; Step d needs a whole, positive timeoutMs",
   });
 });
 

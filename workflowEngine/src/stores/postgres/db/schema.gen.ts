@@ -59,6 +59,7 @@ export interface StepRuns {
   run_id: string;
   started_at: Timestamp | null;
   status: Generated<StepRunStatus>;
+  timeout_ms: number | null;
   worker_id: string | null;
 }
 

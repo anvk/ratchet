@@ -5,7 +5,7 @@ import type {
   RunConcurrency,
   WorkflowDefinition,
   WorkflowEngine,
-  WorkflowEngineSettings,
+  WorkflowEngineSettingsInput,
   WorkflowStore,
 } from "./workflowEngine.types.ts";
 import { UnknownWorkflowError } from "./workflowEngine.errors.ts";
@@ -57,8 +57,8 @@ function concurrencyFor({
 
 /**
  * Creates an engine from its workflows, storage and settings. Every setting
- * has a default. Several engines can run side by side, each only claiming work
- * from its own workflows.
+ * has a default except `timeoutMs`, which must be given. Several engines can
+ * run side by side, each only claiming work from its own workflows.
  */
 export function createWorkflowEngine({
   workflows,
@@ -67,8 +67,12 @@ export function createWorkflowEngine({
 }: {
   workflows: WorkflowDefinition[];
   store: WorkflowStore;
-  settings?: Partial<WorkflowEngineSettings>;
+  settings: WorkflowEngineSettingsInput;
 }): WorkflowEngine {
+  // The type already requires it; the check is for callers that aren't type-checked.
+  if (!(Number.isInteger(overrides?.timeoutMs) && overrides.timeoutMs > 0)) {
+    throw new Error("An engine needs a whole, positive timeoutMs setting");
+  }
   assertUnique(
     workflows.map((w) => w.name),
     "workflow",

@@ -46,11 +46,23 @@ function startHeartbeat({
 }
 
 /**
+ * Starts the clock on one attempt. `signal` fires once `timeoutMs` has passed,
+ * unless stopped first.
+ */
+function startTimeout(timeoutMs: number) {
+  const timedOut = new AbortController();
+  const timer = setTimeout(() => timedOut.abort(), timeoutMs);
+  return { signal: timedOut.signal, stop: () => clearTimeout(timer) };
+}
+
+/**
  * Runs one claimed step, sending heartbeats while it runs, and records whether
  * it succeeded or failed. The step's code is found by running the workflow up
  * to where it asks for this step, with the results the run had saved when the
  * step was claimed. A NonRetryableError fails the step for good; any other
- * error is retried while it has attempts left. When the step succeeds or fails
+ * error is retried while it has attempts left. An attempt that runs past the
+ * claim's `timeoutMs` is no longer waited for: its abortSignal fires and the
+ * attempt fails like one that threw. When the step succeeds or fails
  * for good, the run is advanced as the result is recorded. Returns the run's
  * next step if the store handed it straight to this worker.
  */
@@ -90,6 +102,12 @@ async function executeStep({
   }
 
   const heartbeat = startHeartbeat({ store, workerId, claim });
+  const timeout = startTimeout(claim.timeoutMs);
+  /** Called once the step's function is no longer waited for. */
+  const stopWatching = () => {
+    heartbeat.stop();
+    timeout.stop();
+  };
   let output: unknown;
   try {
     const stepContext: StepRunContext = {
@@ -97,13 +115,24 @@ async function executeStep({
       stepName: claim.stepName,
       attempt: claim.attempt,
       idempotencyKey: `${claim.runId}:${claim.stepName}`,
-      abortSignal: heartbeat.signal,
+      abortSignal: AbortSignal.any([heartbeat.signal, timeout.signal]),
     };
-    // Awaited inside the try, so a step that throws before its first await, or
-    // returns a plain value, is treated like any other.
-    output = await fn(stepContext);
+    // Called through a promise, so a step that throws before its first await,
+    // or returns a plain value, is treated like any other.
+    const attempt = Promise.resolve().then(() => fn(stepContext));
+    // A timed-out attempt is no longer waited for, so nothing else would catch
+    // what it throws later.
+    attempt.catch(() => {});
+    const expired = new Promise<never>((_, reject) => {
+      timeout.signal.addEventListener(
+        "abort",
+        () => reject(new Error(`Timed out after ${claim.timeoutMs}ms`)),
+        { once: true },
+      );
+    });
+    output = await Promise.race([attempt, expired]);
   } catch (err) {
-    heartbeat.stop();
+    stopWatching();
     const message = err instanceof Error ? err.message : String(err);
     const { recorded, retryInMs, failureReason } = await store.failStep({
       claim,
@@ -122,7 +151,7 @@ async function executeStep({
     }
     return null;
   }
-  heartbeat.stop();
+  stopWatching();
 
   const { completed, next } = await store.completeStep({
     claim,

@@ -28,7 +28,11 @@ async function engineWithLeasedStep() {
       }),
   });
 
-  const engine = createWorkflowEngine({ workflows: [leased], store, settings: { pollMs: 1 } });
+  const engine = createWorkflowEngine({
+    workflows: [leased],
+    store,
+    settings: { timeoutMs: 60_000, pollMs: 1 },
+  });
   const worker = engine.runWorker({ workerId: "worker" });
   const signal = await stepStarted;
   /** Lets the step finish and stops the engine. */

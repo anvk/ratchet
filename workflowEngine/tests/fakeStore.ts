@@ -10,12 +10,15 @@ export function fakeStore({
   step = workflow,
   claims = 1,
   leaseMs = 30_000,
+  timeoutMs = 60_000,
 }: {
   workflow: string;
   step?: string;
   claims?: number;
   /** The lease each claim is given. A worker sends a heartbeat every third of it. */
   leaseMs?: number;
+  /** The time limit each claim is given, as the store would work it out. */
+  timeoutMs?: number;
 }) {
   const calls = {
     claims: 0,
@@ -42,6 +45,7 @@ export function fakeStore({
         stepName: step,
         attempt: 1,
         leaseMs,
+        timeoutMs,
         workerId,
         runId: "run",
         workflow,

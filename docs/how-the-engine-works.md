@@ -315,6 +315,22 @@ A step sets its own where the workflow asks for it:
 await ctx.step("screen-sanctions", () => screenSanctions(...), { maxAttempts: 4, backoffMs: 500 });
 ```
 
+**A step can be stuck without failing.** Everything above starts with a step that throws. A vendor that never answers doesn't throw: the step just waits. Its worker is fine, so heartbeats keep going and the lease keeps renewing (section 8). A lease only proves the **worker** is alive, not that the **step** is getting anywhere. Left alone, the step would run for ever, and in a concurrency group it would keep its run's slot for ever too (section 12).
+
+So every attempt has a time limit, **`timeoutMs`**. A step can set its own, next to `maxAttempts`. The rest get the engine's `timeoutMs` setting, the one setting with no default, so an engine can't be created without choosing it. Like a step's other settings, the limit is saved on the step's row when the workflow asks for it, and handed to the worker with the claim.
+
+When the limit passes, the worker fires the step's `abortSignal`, stops waiting for it, and records the attempt as failed with the error `Timed out after 6000ms`. From there it's an ordinary failed attempt: it waits out its backoff and runs again, and it uses up one of the step's attempts. Here is a sanctions check whose vendor doesn't answer the first time:
+
+```
+0.0s   attempt 1 claimed     the vendor never answers
+6.0s   the time limit passes → abortSignal fires, step_retry_scheduled ("Timed out after 6000ms")
+6.5s   attempt 2 claimed     the vendor answers → step_succeeded
+```
+
+Try the **Sanctions vendor hangs** preset to watch it.
+
+The limit is a timer in the worker. JavaScript can't force a function to stop, so a step that ignores its `abortSignal` carries on in the background; whatever it returns or throws later is thrown away. And a worker that has died or frozen can't run a timer at all, but it can't send heartbeats either, so the lease covers that case.
+
 **When the orchestrator fails a step.** A step that loses its worker on its last attempt is failed by the orchestrator's sweep, not by a worker. The orchestrator doesn't have your code, so it can't replay the function. It **marks** the run instead, the same mark a new run gets (section 5), and the next free worker advances it.
 
 **Resuming a failed run (redrive).** Once you've fixed the cause, you don't have to start again from the beginning. `redriveRun` (the **Resume run** button on the run page) puts the same run back to `queued`. It keeps every step that succeeded, **deletes** the ones that didn't, and marks the run. A worker then replays the function: the saved results come straight back, the function reaches the point where it stopped, and it asks for the missing steps as if for the first time. So a resumed step is a new row with a fresh set of attempts.
@@ -462,7 +478,7 @@ The store has rows but not your code, so the methods that advance a run are hand
 
 ## What it doesn't handle
 
-- **A step can run for as long as it likes.** Nothing cuts off an attempt that never returns, as long as its worker keeps sending heartbeats.
+- **A step that ignores its `abortSignal` keeps running after its time limit.** Its result is thrown away, but the work it does in the meantime still happens.
 - **The engine doesn't know a workflow's shape.** It learns each step when the function asks for it. The diagram in the demo's dashboard is drawn from a description each demo workflow writes by hand, next to its code.
 
 These and the rest are listed in `workflowEngine/guarantees.md`.
