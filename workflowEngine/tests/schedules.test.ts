@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createWorkflowEngine, defineWorkflow, UnknownWorkflowError } from "../src/index.ts";
-import { fakeStore } from "./fakeStore.ts";
+import { fakeBroker, fakeStore } from "./fakeStore.ts";
 
 const report = defineWorkflow({
   name: "report",
@@ -19,6 +19,7 @@ function engineWithFakeStore() {
     engine: createWorkflowEngine({
       workflows: [report],
       store,
+      messageBroker: fakeBroker().messageBroker,
       settings: { timeoutMs: 60_000 },
     }),
     calls,

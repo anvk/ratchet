@@ -1,4 +1,4 @@
-import type { WorkflowStore } from "../src/index.ts";
+import type { EngineMessage, MessageBroker, WorkflowStore } from "../src/index.ts";
 
 /**
  * An in-memory WorkflowStore for tests that need no database. It hands out
@@ -88,9 +88,26 @@ export function fakeStore({
       return true;
     },
     fireDueSchedules: async () => 0,
+    relayMessages: async () => 0,
     close: async () => {
       calls.closed++;
     },
   };
   return { store, calls };
+}
+
+/**
+ * An in-memory MessageBroker for tests that need no database. It delivers
+ * what is published to its subscribers in this process, and `tell` delivers a
+ * message as if one had been published.
+ */
+export function fakeBroker() {
+  const listeners = new Set<(message: EngineMessage) => void>();
+  const tell = (message: EngineMessage) => listeners.forEach((listener) => listener(message));
+  const messageBroker: MessageBroker = {
+    publish: async (message) => tell(message),
+    subscribe: async (listener) => void listeners.add(listener),
+    close: async () => {},
+  };
+  return { messageBroker, tell };
 }

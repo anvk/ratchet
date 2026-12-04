@@ -1,4 +1,4 @@
-import { startWorkers, stopWorkers, store, waitForFinish } from "./harness.ts";
+import { messageBroker, startWorkers, stopWorkers, store, waitForFinish } from "./harness.ts";
 
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
@@ -18,6 +18,7 @@ const WORKFLOWS = [scheduled, scheduledExclusive];
 const engine = createWorkflowEngine({
   workflows: WORKFLOWS,
   store: { ...store, close: async () => {} },
+  messageBroker,
   settings: { timeoutMs: 60_000, sweepIntervalMs: 50 },
 });
 
@@ -338,6 +339,7 @@ test("the orchestrator starts a due schedule's run", async () => {
   const orchestratorEngine = createWorkflowEngine({
     workflows: [scheduled],
     store: { ...store, close: async () => {} },
+    messageBroker,
     settings: { timeoutMs: 60_000, sweepIntervalMs: 50 },
   });
   const orchestrator = orchestratorEngine.runOrchestrator();

@@ -1,4 +1,11 @@
-import { startWorkers, stopWorkers, store, waitForFinish, withoutDeadlocks } from "./harness.ts";
+import {
+  messageBroker,
+  startWorkers,
+  stopWorkers,
+  store,
+  waitForFinish,
+  withoutDeadlocks,
+} from "./harness.ts";
 
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
@@ -19,6 +26,7 @@ function newEngine() {
   return createWorkflowEngine({
     workflows: WORKFLOWS,
     store: { ...store, close: async () => {} },
+    messageBroker,
     settings: { timeoutMs: 60_000, sweepIntervalMs: 50 },
   });
 }

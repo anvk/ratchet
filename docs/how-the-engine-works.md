@@ -98,7 +98,7 @@ Replay never runs a step. It only finds out what the function wants next. The st
 
 ## 4. The tables
 
-The schema (`workflowEngine/src/stores/postgres/schema.sql`) has five tables:
+The schema (`workflowEngine/src/stores/postgres/schema.sql`) has six tables:
 
 | Table           | Holds                                                                              |
 | --------------- | ---------------------------------------------------------------------------------- |
@@ -107,6 +107,7 @@ The schema (`workflowEngine/src/stores/postgres/schema.sql`) has five tables:
 | `workflow_runs` | One row each time someone starts a workflow                                        |
 | `step_runs`     | One row per step a run has asked for: **this is the to-do list workers pick from** |
 | `events`        | A diary of everything that happened, never edited                                  |
+| `outbox`        | Messages waiting to be sent to workers: "there is work" (section 18)               |
 
 A workflow's steps aren't saved anywhere ahead of time, because they aren't known ahead of time: they are whatever the function asks for. A `step_runs` row appears at the moment a run asks for that step.
 
@@ -119,11 +120,13 @@ On startup, the API and the orchestrator call `engine.sync()`, which saves each 
 Something calls `startRun`, for example when you press **Start run** in the dashboard. In **one database transaction**, the store:
 
 1. inserts a `workflow_runs` row with status **`queued`**, **marked** as needing its code run (`advance_at` is set);
-2. writes the event `run_queued`.
+2. writes the event `run_queued`;
+3. saves a `work_ready` message in the `outbox`, so a worker gets told (section 18).
 
 ```
 workflow_runs:  [run A: queued, marked]
 step_runs:      (none)
+outbox:         work_ready
 ```
 
 There are no steps yet. Nobody has run the function, so nobody knows what its first step is. The process that starts runs never runs your workflow's code; that's a worker's job.
@@ -140,8 +143,10 @@ A worker (`workflowEngine.worker.ts`) is a loop that runs forever:
 loop:
   is there a marked run?  → run its code, save what it asked for
   is there a ready step?  → run it, renewing its lease as it goes, save the result
-  neither                 → sleep 250ms (pollMs), try again
+  neither                 → wait until told there is work, then try again
 ```
+
+A worker with nothing to do doesn't keep asking the database. It waits for a message, and section 18 explains where that message comes from.
 
 **Running a marked run's code** is called **advancing** it (`advanceRun` in `postgres.store.ts`). For run A, in one transaction, the worker locks the run, replays the function against what is saved (nothing), and gets "parked, I need `receive-payment`". So it:
 
@@ -200,7 +205,7 @@ await ctx.step("score-risk", () => scoreRisk(...), { leaseMs: 10_000 });
 
 ## 9. The orchestrator: when a worker goes silent
 
-The orchestrator (`demo/workflows/orchestrator.ts`) is a separate process running a loop. It has two jobs. This section is about the first; the second, starting runs by the clock, is section 14. Every second (`sweepIntervalMs`) it **sweeps**: it looks for `running` steps whose lease has expired, makes each one **`ready`** again, clears its worker, and writes a `step_lease_expired` event. The next worker that asks claims it as **attempt 2**.
+The orchestrator (`demo/workflows/orchestrator.ts`) is a separate process running a loop. It has three jobs. This section is about the first. The second, starting runs by the clock, is section 14, and the third, passing messages on to workers, is section 18. Every second (`sweepIntervalMs`) it **sweeps**: it looks for `running` steps whose lease has expired, makes each one **`ready`** again, clears its worker, and writes a `step_lease_expired` event. The next worker that asks claims it as **attempt 2**.
 
 **A worker crashes:**
 
@@ -230,7 +235,7 @@ That's why `score-risk` sets `leaseMs: 10_000`: a normal risk check blocks for 3
 
 **What this means for your steps:** a step can run more than once. If worker-2 died after charging the customer but before saving the result, attempt 2 charges again. That is what the step's idempotency key is for (section 16).
 
-The orchestrator never runs your code. It only moves steps back to `ready`.
+The orchestrator never runs your code. Here it only moves steps back to `ready`, and saves a message so a worker gets told.
 
 ---
 
@@ -583,7 +588,49 @@ When you press Ctrl+C on a worker (`closeOnSignals`):
 
 ---
 
-## 18. The store interface: why Postgres is swappable
+## 18. Messages: how a worker hears there is work
+
+A worker with nothing to do could ask the database "anything for me?" a few times a second. With ten workers that is dozens of queries a second that find nothing. So workers don't ask. They wait to be **told**.
+
+```
+store ──(same transaction)──▶ outbox ──(the orchestrator's relay)──▶ message broker ──▶ workers
+```
+
+**1. The store saves a message with the work.** Whenever a change leaves something for a worker to do, the same transaction inserts a row in the `outbox` table: a `work_ready` message. That happens when:
+
+- a run is marked: it was started, resumed, given its turn (section 12) or fired by a schedule, or one of its steps lost its worker for the last time;
+- a run's function asks for a step that nobody takes on the spot;
+- a step will retry, in which case the message is held back until the step's wait is over;
+- the orchestrator makes a lost step ready again.
+
+Because the work and the message are saved together, there is never one without the other. If the transaction fails, both are gone.
+
+**2. The orchestrator relays it.** Ten times a second (`relayIntervalMs`), the orchestrator's **relay** takes the outbox's due rows, hands them to the **message broker** and deletes them, in one transaction. If the broker can't be reached, the delete is undone and the rows are tried again a second later.
+
+**3. The broker tells every worker.** `createPostgresMessageBroker()` uses Postgres's own `LISTEN`/`NOTIFY`: each worker holds a connection that listens, and Postgres pushes the message to all of them. A worker that was waiting wakes up and goes round its loop.
+
+**Why not notify straight from `startRun`?** The store could call the broker itself. But then a crash between saving the run and sending the message would leave a run nobody was told about. Saving the message in the same transaction and sending it afterwards closes that gap, and it means the store never needs to know what the broker is.
+
+**A message only says "look".** `work_ready` doesn't name a run or a step, and a worker that hears it does nothing special: it runs its ordinary loop, and claiming (section 7) decides who gets what. That keeps messages harmless:
+
+- A message that arrives twice just makes workers look twice.
+- Fifty runs started at once leave fifty rows, and the relay sends **one** message for all of them, since they all mean the same thing.
+- Every waiting worker wakes for one new step. One claims it, and the rest find nothing and wait again.
+
+**A step the worker takes itself needs no message.** With `sticky` claim order (section 15), a worker that finishes a step takes the run's next step in the same transaction. No other worker could take it, so nothing is saved for it.
+
+**What if a message is lost?** `NOTIFY` isn't kept for a worker whose connection is down at that moment. Two things cover that:
+
+- When the broker's listening connection drops, it reconnects by itself and tells its workers to look, since it can't know what it missed.
+- Every worker also looks by itself **every 30 seconds**, whatever it has heard. So a lost message makes a step late, never stuck.
+
+**Without an orchestrator, nothing is relayed.** Messages pile up in the outbox and workers find work only on their 30-second look. Starting the orchestrator sends the backlog as one message.
+
+**A worker never misses a message while it is looking.** Suppose a worker's query finds nothing, and a run is started a moment later, before the worker starts waiting. The worker notes every message from the moment it begins to look. If one came in meanwhile, it looks again instead of waiting.
+
+---
+
+## 19. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -597,32 +644,36 @@ interface WorkflowStore {
   createSchedule(...) updateSchedule(...)
   deleteSchedule(...) setSchedulePaused(...)
   fireDueSchedules(...)
+  relayMessages(...)
   close()
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same sixteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same seventeen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
+The message broker is swappable the same way. It is a `MessageBroker`, with three methods: `publish`, `subscribe` and `close`.
+
 ---
 
-## 19. The whole picture
+## 20. The whole picture
 
 ```
- Dashboard ──HTTP──▶ API ──startRun──▶ ┌──────────── Postgres ────────────┐
-    ▲                 │                │ workflow_runs  step_runs  events │
-    └─────reads───────┘                └──────────────────────────────────┘
+ Dashboard ──HTTP──▶ API ──startRun──▶ ┌───────────────── Postgres ─────────────────┐
+    ▲                 │                │ workflow_runs  step_runs  events  outbox   │
+    └─────reads───────┘                └────────────────────────────────────────────┘
                                           ▲   advance / claim / heartbeat / complete / fail
                                ┌──────────┼──────────┬─────────────┐
                            worker-1   worker-2   worker-3    orchestrator
-                                                             (sweeps expired leases,
-                                                              fires due schedules)
+                               ▲          ▲          ▲       (sweeps expired leases,
+                               └──────────┴──────────┴────── fires due schedules,
+                                    "there is work"           relays messages)
 ```
 
 1. The **API** starts runs (through the engine) and reads tables for the dashboard.
 2. **Workers** run your code: the workflow function, to find out what it asks for next, and the steps it asks for.
-3. The **orchestrator** gives a step back when its worker goes silent, and starts the runs that schedules call for.
+3. The **orchestrator** gives a step back when its worker goes silent, starts the runs that schedules call for, and tells workers when there is work.
 4. **Postgres** holds everything, so any process can die and restart without losing saved progress.
 
 ---

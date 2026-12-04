@@ -1,6 +1,7 @@
 import { DEFAULT_ENGINE_SETTINGS } from "./workflowEngine.constants.ts";
 import type {
   AdvanceRun,
+  MessageBroker,
   Registry,
   RunConcurrency,
   ScheduledRun,
@@ -58,17 +59,20 @@ function concurrencyFor({
 }
 
 /**
- * Creates an engine from its workflows, storage and settings. Every setting
- * has a default except `timeoutMs`, which must be given. Several engines can
+ * Creates an engine from its workflows, storage, message broker and settings.
+ * Every setting has a default except `timeoutMs`, which must be given. Several engines can
  * run side by side, each only claiming work from its own workflows.
  */
 export function createWorkflowEngine({
   workflows,
   store,
+  messageBroker,
   settings: overrides,
 }: {
   workflows: WorkflowDefinition[];
   store: WorkflowStore;
+  /** Carries messages from the orchestrator to the workers. See MessageBroker. */
+  messageBroker: MessageBroker;
   settings: WorkflowEngineSettingsInput;
 }): WorkflowEngine {
   // The type already requires it; the check is for callers that aren't type-checked.
@@ -210,6 +214,7 @@ export function createWorkflowEngine({
         runWorker({
           registry,
           store,
+          messageBroker,
           settings,
           advance: advanceRun,
           stopSignal: stop.signal,
@@ -218,12 +223,19 @@ export function createWorkflowEngine({
       ),
     runOrchestrator: () =>
       track(
-        runOrchestrator({ store, settings, stopSignal: stop.signal, workflows, scheduledRunFor }),
+        runOrchestrator({
+          store,
+          messageBroker,
+          settings,
+          stopSignal: stop.signal,
+          workflows,
+          scheduledRunFor,
+        }),
       ),
     async close({ force = false } = {}) {
       stop.abort();
       if (!force) await waitForLoops();
-      closed ??= store.close();
+      closed ??= messageBroker.close().then(() => store.close());
       await closed;
     },
   };

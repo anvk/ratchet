@@ -1,10 +1,12 @@
 import { hostname } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
+import { IDLE_LOOK_MS } from "./workflowEngine.constants.ts";
 import { NonRetryableError } from "./workflowEngine.errors.ts";
 import { locate } from "./workflowEngine.replay.ts";
 import type {
   AdvanceRun,
   Claim,
+  MessageBroker,
   Registry,
   StepDefaults,
   StepRunContext,
@@ -173,13 +175,50 @@ function logRefused({ workerId, claim }: { workerId: string; claim: Claim }) {
 }
 
 /**
+ * Lets a worker with nothing to do wait until it is told there is work.
+ *
+ * `told` is called for each message. `forget` is called just before the worker
+ * looks for work, and `wait` once it has found none. A message that arrives
+ * while it is looking may be about work the look missed, so it isn't
+ * forgotten: `wait` then returns at once and the worker looks again.
+ */
+function createWakeUp(stopSignal: AbortSignal) {
+  let heard = false;
+  let wake: (() => void) | undefined;
+  stopSignal.addEventListener("abort", () => wake?.(), { once: true });
+  return {
+    told() {
+      heard = true;
+      wake?.();
+    },
+    forget() {
+      heard = false;
+    },
+    /** Waits to be told, for at most `ms`, or until the worker is told to stop. */
+    async wait(ms: number) {
+      if (heard || stopSignal.aborted) return;
+      let timer: NodeJS.Timeout | undefined;
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+        timer = setTimeout(resolve, ms);
+      });
+      clearTimeout(timer);
+      wake = undefined;
+    },
+  };
+}
+
+/**
  * Does a worker's two jobs, one at a time, until stopSignal fires, finishing
  * the step it is on: advancing runs that are marked for it, and claiming and
- * running steps. When there is neither, it waits pollMs and looks again.
+ * running steps. When there is neither, it waits to be told `work_ready`
+ * through the message broker. A message can be lost, so it also looks by
+ * itself every IDLE_LOOK_MS.
  */
 export async function runWorker({
   registry,
   store,
+  messageBroker,
   settings,
   advance,
   stopSignal,
@@ -187,28 +226,35 @@ export async function runWorker({
 }: {
   registry: Registry;
   store: WorkflowStore;
+  messageBroker: MessageBroker;
   settings: WorkflowEngineSettings;
   /** Runs a run's workflow code. See AdvanceRun. */
   advance: AdvanceRun;
   stopSignal: AbortSignal;
   workerId?: string;
 }) {
-  const { pollMs, errorBackoffMs, claimOrder } = settings;
+  const { errorBackoffMs, claimOrder } = settings;
   const defaults = stepDefaults(settings);
   const workflows = [...registry.values()];
 
   /** Waits, but wakes up as soon as the worker is told to stop. */
   const wait = (ms: number) => sleep(ms, undefined, { signal: stopSignal }).catch(() => {});
 
+  const wakeUp = createWakeUp(stopSignal);
+  await messageBroker.subscribe((message) => {
+    if (message.type === "work_ready") wakeUp.told();
+  });
+
   console.log(`[${workerId}] pid ${process.pid}, claim order ${claimOrder}`);
 
   while (!stopSignal.aborted) {
     try {
+      wakeUp.forget();
       // Advancing comes first: it is quick, and it is what makes steps claimable.
       if (await store.advanceRun({ workflows, advance })) continue;
       let claim = await store.claimStep({ workerId, workflows, order: claimOrder, defaults });
       if (!claim) {
-        await wait(pollMs);
+        await wakeUp.wait(IDLE_LOOK_MS);
         continue;
       }
       // Sticky workers keep going on the same run, unless they've been told to stop.

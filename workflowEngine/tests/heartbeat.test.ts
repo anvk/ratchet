@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createWorkflowEngine, defineWorkflow } from "../src/index.ts";
-import { fakeStore } from "./fakeStore.ts";
+import { fakeBroker, fakeStore } from "./fakeStore.ts";
 
 /**
  * Starts an engine whose one step runs until the returned release function is
@@ -31,7 +31,8 @@ async function engineWithLeasedStep() {
   const engine = createWorkflowEngine({
     workflows: [leased],
     store,
-    settings: { timeoutMs: 60_000, pollMs: 1 },
+    messageBroker: fakeBroker().messageBroker,
+    settings: { timeoutMs: 60_000 },
   });
   const worker = engine.runWorker({ workerId: "worker" });
   const signal = await stepStarted;

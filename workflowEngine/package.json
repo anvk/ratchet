@@ -6,6 +6,7 @@
     ".": "./src/index.ts",
     "./constants": "./src/workflowEngine.constants.ts",
     "./postgres": "./src/stores/postgres/index.ts",
+    "./messageBrokers/postgres": "./src/messageBrokers/postgres/index.ts",
     "./utils": "./src/workflowEngine.utils.ts"
   },
   "scripts": {

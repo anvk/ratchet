@@ -2,6 +2,7 @@ import {
   advanceAll,
   advanceFor,
   defaults,
+  messageBroker,
   startWorkers,
   stopWorkers,
   store,
@@ -31,7 +32,8 @@ const engineFor = (definitions: WorkflowDefinition[]) =>
   createWorkflowEngine({
     workflows: definitions,
     store: { ...store, close: async () => {} },
-    settings: { timeoutMs: 60_000, pollMs: 5, backoffMs: 10 },
+    messageBroker,
+    settings: { timeoutMs: 60_000, backoffMs: 10 },
   });
 
 /** Starts a run of a workflow on workers in this process, waits for it to finish, and stops the workers. */
