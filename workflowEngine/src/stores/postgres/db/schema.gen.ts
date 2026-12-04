@@ -46,6 +46,7 @@ export interface Outbox {
   available_at: Generated<Timestamp>;
   created_at: Generated<Timestamp>;
   id: Generated<Int8>;
+  run_id: string | null;
   type: string;
 }
 

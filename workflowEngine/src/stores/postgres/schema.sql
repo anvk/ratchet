@@ -5,7 +5,7 @@
 --   workflows                         what can be run
 --   schedules                         what is started by the clock
 --   workflow_runs, step_runs, events  what has been run, and what happened
---   outbox                            messages about work for a worker
+--   outbox                            messages for workers
 
 CREATE TYPE workflow_run_status AS ENUM (
   'queued',    -- created or redriven, and its code hasn't run since
@@ -194,11 +194,17 @@ CREATE TABLE outbox (
   id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   -- 'work_ready': there is a run to advance or a step to claim. It doesn't say
   -- which.
+  -- 'run_cancelled': a run was cancelled while a worker was running one of its
+  -- steps.
   type         text NOT NULL,
+  -- The run a 'run_cancelled' message is about. Not a foreign key: a message
+  -- needs nothing from the run's row.
+  run_id       uuid,
   -- The message means nothing before this. Later than created_at for a step
   -- waiting to retry: its message waits with it.
   available_at timestamptz NOT NULL DEFAULT now(),
-  created_at   timestamptz NOT NULL DEFAULT now()
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  CHECK ((type = 'run_cancelled') = (run_id IS NOT NULL))
 );
 
 CREATE INDEX outbox_available_idx ON outbox (available_at, id);

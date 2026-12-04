@@ -66,6 +66,15 @@ async function announceWork({ trx, inMs = 0 }: { trx: Tx; inMs?: number }) {
 }
 
 /**
+ * Saves a `run_cancelled` message, in the transaction that cancels the run:
+ * a worker running one of the run's steps should ask now whether the step is
+ * still its own, and not wait for its next heartbeat.
+ */
+async function announceCancel({ trx, runId }: { trx: Tx; runId: string }) {
+  await trx.insertInto("outbox").values({ type: "run_cancelled", run_id: runId }).execute();
+}
+
+/**
  * Matches the rows of `workflows` (as `w`) that are one of these workflows at
  * the version this process has. A worker's claims are limited by it, so it never
  * works on a run started on code it doesn't have.
@@ -496,6 +505,7 @@ async function stopUnfinishedSteps({
       });
     }
   }
+  return { stoppedRunning: steps.some((step) => step.status === "failed") };
 }
 
 /**
@@ -984,8 +994,10 @@ async function redriveRun({ runId }: { runId: string }): Promise<boolean> {
 /**
  * Stops a run that hasn't finished, and returns whether it did. The run is
  * `cancelled` at once and unmarked, so its workflow's code is never run again.
- * Its steps are stopped as when a run finishes by itself: a worker still
- * running one hears at its next heartbeat, and its result is refused.
+ * Its steps are stopped as when a run finishes by itself, and the result of
+ * one a worker is still running is refused. That worker is sent a
+ * `run_cancelled` message, so it finds out without waiting for its next
+ * heartbeat.
  *
  * Only a run that held a slot in its group hands one on. A run cancelled while
  * it waited for a slot frees nothing, and must not take the group's lock: a
@@ -1002,7 +1014,13 @@ async function cancelRun({ runId }: { runId: string }): Promise<boolean> {
       .executeTakeFirst();
     if (!run || run.finished_at !== null) return false;
 
-    await stopUnfinishedSteps({ trx, runId, error: "Its run was cancelled" });
+    const { stoppedRunning } = await stopUnfinishedSteps({
+      trx,
+      runId,
+      error: "Its run was cancelled",
+    });
+    // Only a worker running one of its steps has anything to stop.
+    if (stoppedRunning) await announceCancel({ trx, runId });
     await trx
       .updateTable("workflow_runs")
       .set({ status: "cancelled", finished_at: sql<Date>`now()`, advance_at: null })
@@ -1312,8 +1330,9 @@ async function fireDueSchedules({
  * there for the next call. If the commit fails after a publish went out, the
  * message is published again: at least once, not exactly once.
  *
- * Every row means the same thing, so however many there are, one message is
- * published. A second relay running at the same moment waits for this one's
+ * Every `work_ready` row means the same thing, so however many there are, one
+ * message is published for them. A `run_cancelled` message is published for
+ * each run that has one. A second relay running at the same moment waits for this one's
  * delete, and then finds those rows gone.
  */
 async function relayMessages({
@@ -1326,9 +1345,11 @@ async function relayMessages({
       .deleteFrom("outbox")
       // A retry's message waits here until its step can be claimed.
       .where("available_at", "<=", sql<Date>`now()`)
-      .returning("id")
+      .returning(["type", "run_id"])
       .execute();
-    if (rows.length > 0) await publish({ type: "work_ready" });
+    if (rows.some((row) => row.type === "work_ready")) await publish({ type: "work_ready" });
+    const cancelled = new Set(rows.flatMap((row) => row.run_id ?? []));
+    for (const runId of cancelled) await publish({ type: "run_cancelled", runId });
     return rows.length;
   });
 }

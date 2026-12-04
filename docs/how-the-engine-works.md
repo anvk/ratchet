@@ -107,7 +107,7 @@ The schema (`workflowEngine/src/stores/postgres/schema.sql`) has six tables:
 | `workflow_runs` | One row each time someone starts a workflow                                        |
 | `step_runs`     | One row per step a run has asked for: **this is the to-do list workers pick from** |
 | `events`        | A diary of everything that happened, never edited                                  |
-| `outbox`        | Messages waiting to be sent to workers: "there is work" (section 18)               |
+| `outbox`        | Messages waiting to be sent to workers, such as "there is work" (section 18)       |
 
 A workflow's steps aren't saved anywhere ahead of time, because they aren't known ahead of time: they are whatever the function asks for. A `step_runs` row appears at the moment a run asks for that step.
 
@@ -419,7 +419,7 @@ This is the same thing that happens to unfinished steps when a function ends by 
 
 **The function isn't told.** A cancel ends the run at once. The function doesn't get a chance to catch anything or to undo earlier steps, the way it can when a step fails. If a cancelled payment was half done, that is for whoever cancelled it to deal with.
 
-**How the worker finds out.** Nothing is sent to the worker running the cut-off step. Its step is no longer `running`, so its next heartbeat fails (section 8), which fires the step's `abortSignal`, and whatever the step returns is refused. The run is over the moment you cancel; the worker hears within a third of the step's lease.
+**How the worker finds out.** The cut-off step is no longer `running`, so the next heartbeat its worker sends fails (section 8). That fires the step's `abortSignal`, and whatever the step returns is refused. But a heartbeat comes only every third of the lease, which is 10 seconds by default. So the cancel also saves a **`run_cancelled` message** naming the run (section 18), and the worker running the step sends a heartbeat the moment it hears, about a tenth of a second later. The run is over the moment you cancel; the message only makes the step's code hear sooner.
 
 **A run that is waiting for a slot** can be cancelled too. It never gets the slot: when one comes free, it goes to the next run in line.
 
@@ -616,6 +616,8 @@ Because the work and the message are saved together, there is never one without 
 - A message that arrives twice just makes workers look twice.
 - Fifty runs started at once leave fifty rows, and the relay sends **one** message for all of them, since they all mean the same thing.
 - Every waiting worker wakes for one new step. One claims it, and the rest find nothing and wait again.
+
+**The other message: `run_cancelled`.** One message does name something. When a run is cancelled while a worker is running one of its steps (section 13), the cancel's transaction saves a `run_cancelled` row with the run's id, and the relay publishes it like the others. Every worker receives it. The one running a step of that run sends the step's heartbeat at once; the rest ignore it. It is still only a hint: the heartbeat asks the database whether the step is the worker's, and the database's answer is what stops the step. If the message never arrives, the next ordinary heartbeat does the same job later.
 
 **A step the worker takes itself needs no message.** With `sticky` claim order (section 15), a worker that finishes a step takes the run's next step in the same transaction. No other worker could take it, so nothing is saved for it.
 
