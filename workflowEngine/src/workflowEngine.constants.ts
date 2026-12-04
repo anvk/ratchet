@@ -43,13 +43,20 @@ export const REDRIVABLE_FAILURE_REASONS: readonly FailureReason[] = [
 ];
 
 /**
+ * How often a worker with nothing to do looks for work without being told.
+ * Messages are what wake it; this is for one that was lost, so that the work
+ * it was about is late and not stuck.
+ */
+export const IDLE_LOOK_MS = 30_000;
+
+/**
  * The settings an engine uses for anything createWorkflowEngine isn't given.
  * timeoutMs isn't here: how long a step may take depends on what the steps
  * do, so it must be given.
  */
 export const DEFAULT_ENGINE_SETTINGS: Omit<WorkflowEngineSettings, "timeoutMs"> = {
-  /** An idle worker looks for work four times a second: quick to notice, cheap to ask. */
-  pollMs: 250,
+  /** Messages are relayed ten times a second: a worker hears of new work within 100ms. */
+  relayIntervalMs: 100,
   /** After an unexpected error, wait a second so a database outage isn't hammered. */
   errorBackoffMs: 1000,
   /** Graceful close waits up to 30s for running steps, like a typical deploy's grace period. */

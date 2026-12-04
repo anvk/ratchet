@@ -2,6 +2,7 @@ import {
   advanceAll,
   advanceFor,
   defaults,
+  messageBroker,
   startWorkers,
   stopWorkers,
   store,
@@ -37,6 +38,7 @@ const advance = advanceFor([line]);
 const engine = createWorkflowEngine({
   workflows: [exclusive, paired, pipeline, line],
   store,
+  messageBroker,
   settings: { timeoutMs: 60_000 },
 });
 
@@ -159,6 +161,7 @@ test("a key function that throws starts no run", async () => {
   const pickyEngine = createWorkflowEngine({
     workflows: [picky],
     store,
+    messageBroker,
     settings: { timeoutMs: 60_000 },
   });
   await pickyEngine.sync();

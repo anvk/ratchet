@@ -36,10 +36,10 @@ running; none of it is needed to use the engine.
 
 **The engine**
 
-| Path              | What's there                                                                                                                                                                                               |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workflowEngine/` | Replaying workflow functions, workers, the orchestrator, leases, retries, the registry, and the `WorkflowStore` interface, with Postgres in `src/stores/postgres/`. What it promises is in `guarantees.md` |
-| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers. `old/` holds its earlier versions                                                                                         |
+| Path              | What's there                                                                                                                                                                                                                                                       |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `workflowEngine/` | Replaying workflow functions, workers, the orchestrator, leases, retries, the registry, and the `WorkflowStore` and `MessageBroker` interfaces, with Postgres in `src/stores/postgres/` and `src/messageBrokers/postgres/`. What it promises is in `guarantees.md` |
+| `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers. `old/` holds its earlier versions                                                                                                                                                 |
 
 **Demo only**
 
@@ -140,18 +140,20 @@ Where the engine can tell a rule was broken, the run fails with
 ### Create the engine
 
 An engine pairs your workflows with a store, which keeps their state in
-Postgres. Put it in one module that every process imports, so they all agree
+Postgres, and a message broker, which tells workers when there is work. Put it in one module that every process imports, so they all agree
 on the workflows and settings:
 
 ```ts
 // engine.ts
 import { createWorkflowEngine } from "@ratchet/engine";
+import { createPostgresMessageBroker } from "@ratchet/engine/messageBrokers/postgres";
 import { createPostgresStore } from "@ratchet/engine/postgres";
 import stockReport from "./stockReport.ts";
 
 export const engine = createWorkflowEngine({
   workflows: [stockReport],
   store: createPostgresStore(), // connects to DATABASE_URL
+  messageBroker: createPostgresMessageBroker(), // Postgres LISTEN/NOTIFY, on the same database
   // timeoutMs, how long one attempt of a step may take, is required. The
   // rest are optional; see WorkflowEngineSettings.
   settings: { timeoutMs: 60_000 },
@@ -182,8 +184,8 @@ returns the first run's id.
 
 **Workers** run your code, until they're told to stop: the workflow's
 function, to see what it asks for next, and the steps it asks for. Run as many
-as you need; two never get the same step. An idle worker looks for work every
-`pollMs`.
+as you need; two never get the same step. An idle worker waits until the
+orchestrator tells it there is work.
 
 ```ts
 // worker.ts
@@ -196,7 +198,7 @@ await engine.close();
 ```
 
 **One orchestrator**, which must be running: it is the only process that
-recovers lost steps and starts scheduled runs. It gives a step to another
+tells workers there is work, recovers lost steps and starts scheduled runs. It gives a step to another
 worker when its worker stops sending heartbeats, for example because it
 crashed, and fails a step that has lost its worker on every attempt it had. It
 starts runs too, so it calls `sync()` first.
@@ -225,10 +227,12 @@ Workers don't call `sync()`.
   killing the process, so a worker can finish the step it is on. A worker
   killed mid-step loses nothing: the orchestrator gives the step to another
   worker once its lease expires.
-- A second orchestrator is safe: a lease is swept once, whichever of them gets
-  there first.
-- Each process keeps up to 10 Postgres connections. Keep processes × 10 under
-  Postgres's `max_connections`.
+- A second orchestrator is safe: a lease is swept once and a message relayed
+  once, whichever of them gets there first.
+- Each process keeps up to 12 Postgres connections: 10 for the store and 2 for
+  the message broker. Keep processes × 12 under Postgres's `max_connections`.
+- A worker's message broker needs a direct connection to Postgres, not one
+  through a pooler that hands out connections per transaction.
 
 The `demo/workflows/` folder is a working example of this setup, with the
 dashboard on top.
@@ -242,7 +246,7 @@ dashboard on top.
 | `workflow_runs` | One row each time a workflow is started, with the version it started on |
 | `step_runs`     | Each step a run has asked for, and how it went; workers claim from here |
 | `events`        | Append-only history of every state change                               |
-| `outbox`        | One row per message that there is work for a worker                     |
+| `outbox`        | Messages that there is work, waiting to be sent to workers              |
 
 The full definition is in
 [`workflowEngine/src/stores/postgres/schema.sql`](workflowEngine/src/stores/postgres/schema.sql). TypeScript types

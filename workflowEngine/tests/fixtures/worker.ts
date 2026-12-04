@@ -1,12 +1,13 @@
 import { closeOnSignals, createWorkflowEngine } from "../../src/index.ts";
+import { createPostgresMessageBroker } from "../../src/messageBrokers/postgres/index.ts";
 import { createPostgresStore } from "../../src/stores/postgres/index.ts";
 import { scheduledWorkflows, workflows } from "./workflows.ts";
 
 const engine = createWorkflowEngine({
   workflows: [...workflows, ...scheduledWorkflows],
   store: createPostgresStore(),
-  // Short, so tests don't spend their time waiting for a worker to look.
-  settings: { timeoutMs: 60_000, pollMs: 5 },
+  messageBroker: createPostgresMessageBroker(),
+  settings: { timeoutMs: 60_000 },
 });
 
 closeOnSignals(engine);

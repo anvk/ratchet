@@ -10,7 +10,7 @@ import {
   type WorkflowEngine,
   type WorkflowEngineSettings,
 } from "../src/index.ts";
-import { fakeStore } from "./fakeStore.ts";
+import { fakeBroker, fakeStore } from "./fakeStore.ts";
 
 /** Starts an engine whose step runs until the returned release function is called. */
 async function engineWithRunningStep(settings?: Partial<WorkflowEngineSettings>) {
@@ -33,7 +33,8 @@ async function engineWithRunningStep(settings?: Partial<WorkflowEngineSettings>)
   const engine: WorkflowEngine = createWorkflowEngine({
     workflows: [slow],
     store,
-    settings: { timeoutMs: 60_000, pollMs: 1, ...settings },
+    messageBroker: fakeBroker().messageBroker,
+    settings: { timeoutMs: 60_000, ...settings },
   });
   const worker = engine.runWorker({ workerId: "worker" });
   await stepStarted;

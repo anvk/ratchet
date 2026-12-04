@@ -2,6 +2,7 @@ import {
   advanceAll,
   advanceFor,
   defaults,
+  messageBroker,
   startWorkers,
   stopWorkers,
   store,
@@ -45,6 +46,7 @@ const advance = advanceFor([pair]);
 const engine = createWorkflowEngine({
   workflows: [pipeline, exclusive, pair],
   store,
+  messageBroker,
   settings: { timeoutMs: 60_000 },
 });
 
@@ -236,7 +238,8 @@ function workerFor(definitions: WorkflowDefinition[]) {
   const inProcess = createWorkflowEngine({
     workflows: definitions,
     store: { ...store, close: async () => {} },
-    settings: { timeoutMs: 60_000, pollMs: 5 },
+    messageBroker,
+    settings: { timeoutMs: 60_000 },
   });
   const worker = inProcess.runWorker({ workerId: "cancel-worker" });
   /** Stops the worker and waits for it. */

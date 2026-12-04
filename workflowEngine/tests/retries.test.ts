@@ -1,4 +1,4 @@
-import { startWorkers, stopWorkers, store, waitForFinish } from "./harness.ts";
+import { messageBroker, startWorkers, stopWorkers, store, waitForFinish } from "./harness.ts";
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -11,6 +11,7 @@ import { doomed, flaky, workflows } from "./fixtures/workflows.ts";
 const orchestrator = createWorkflowEngine({
   workflows,
   store: { ...store, close: async () => {} },
+  messageBroker,
   settings: { timeoutMs: 60_000, sweepIntervalMs: 50 },
 });
 
@@ -171,7 +172,8 @@ test("a workflow can catch a step that ran out of attempts, and carry on", async
   const engine = createWorkflowEngine({
     workflows: [patient],
     store: { ...store, close: async () => {} },
-    settings: { timeoutMs: 60_000, pollMs: 5 },
+    messageBroker,
+    settings: { timeoutMs: 60_000 },
   });
   await engine.sync();
   const worker = engine.runWorker({ workerId: "patient-worker" });

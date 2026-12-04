@@ -13,7 +13,7 @@ import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createWorkflowEngine, defineWorkflow, type StepFunction } from "../src/index.ts";
 import { db } from "../src/stores/postgres/index.ts";
-import { fakeStore } from "./fakeStore.ts";
+import { fakeBroker, fakeStore } from "./fakeStore.ts";
 import { stalling } from "./fixtures/workflows.ts";
 
 // Real workers run the stalling workflow. The tests with a fake store run their
@@ -35,7 +35,8 @@ function runOnce({ fn, timeoutMs }: { fn: StepFunction; timeoutMs: number }) {
   const engine = createWorkflowEngine({
     workflows: [timed],
     store: fake,
-    settings: { timeoutMs: 60_000, pollMs: 5 },
+    messageBroker: fakeBroker().messageBroker,
+    settings: { timeoutMs: 60_000 },
   });
   const worker = engine.runWorker();
   /** Stops the worker and waits for it. */
@@ -173,12 +174,22 @@ test("a step's own timeoutMs wins over the engine's, and the sticky handoff gets
 test("an engine can't be created without a whole, positive timeoutMs", () => {
   const { store: fake } = fakeStore({ workflow: "timed" });
   const create = (settings: object) =>
-    createWorkflowEngine({ workflows: [], store: fake, settings: settings as never });
+    createWorkflowEngine({
+      workflows: [],
+      store: fake,
+      messageBroker: fakeBroker().messageBroker,
+      settings: settings as never,
+    });
   for (const settings of [{}, { timeoutMs: 0 }, { timeoutMs: -1 }, { timeoutMs: 1.5 }]) {
     assert.throws(() => create(settings), /needs a whole, positive timeoutMs setting/);
   }
   assert.throws(
-    () => createWorkflowEngine({ workflows: [], store: fake } as never),
+    () =>
+      createWorkflowEngine({
+        workflows: [],
+        store: fake,
+        messageBroker: fakeBroker().messageBroker,
+      } as never),
     /needs a whole, positive timeoutMs setting/,
   );
   assert.doesNotThrow(() => create({ timeoutMs: 1 }));

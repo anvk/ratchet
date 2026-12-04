@@ -250,6 +250,11 @@ export interface ScheduleName {
  * its code doesn't run. Whenever a run in a group finishes, its slot goes to
  * the group's oldest waiting run, which is marked. A group never has more runs
  * holding a slot than its limit, however many start or finish at once.
+ *
+ * A change that leaves work for a worker, a run to advance or a step to claim,
+ * saves a `work_ready` message with it, for relayMessages to hand over. A step
+ * that will retry can't be claimed until its backoff is over, so its message
+ * is held back until then. Work that a worker takes as it is made saves none.
  */
 export interface WorkflowStore {
   /** Saves each workflow's name and version, so runs of it can be started. Safe to repeat. */
@@ -398,7 +403,49 @@ export interface WorkflowStore {
     workflows: WorkflowDefinition[];
     scheduledRunFor: (schedule: ScheduleName & { input: unknown }) => ScheduledRun;
   }): Promise<number>;
+  /**
+   * Hands the saved messages that are due to `publish` and removes them. Any
+   * number of waiting `work_ready` messages are published as one. If `publish`
+   * throws, they stay saved for the next call, so a message can be published
+   * more than once but is never lost. Safe to call from several processes at
+   * once. Returns how many saved messages it removed.
+   */
+  relayMessages(request: { publish: (message: EngineMessage) => Promise<void> }): Promise<number>;
   /** Releases connections or file handles. */
+  close(): Promise<void>;
+}
+
+/**
+ * What the orchestrator tells workers. A message is a hint and never an
+ * instruction: a worker acts on one by asking the store, which decides. So a
+ * message may arrive more than once, or with nothing behind it, and do no harm.
+ *
+ * - `work_ready`: there may be a run to advance or a step to claim. It doesn't
+ *   say which.
+ */
+export type EngineMessage = { type: "work_ready" };
+
+/**
+ * Carries messages from the orchestrator to the workers, across processes. The
+ * engine only talks to this interface, so something other than Postgres can
+ * carry them by implementing it.
+ *
+ * Only the orchestrator publishes, from what the store has saved (see
+ * WorkflowStore.relayMessages), and only workers subscribe.
+ *
+ * A message may be lost: an idle worker also looks for work by itself every
+ * 30 seconds. An implementation that knows it may have missed one, after a
+ * lost connection say, should tell its subscribers `work_ready` itself.
+ */
+export interface MessageBroker {
+  /**
+   * Sends a message to every subscriber, in this process and in others. Throws
+   * if it couldn't be sent, so that the message stays saved.
+   */
+  publish(message: EngineMessage): Promise<void>;
+  /** Calls the listener for each message published from now on, until close. */
+  subscribe(listener: (message: EngineMessage) => void): Promise<void>;
+  /** Releases connections. */
   close(): Promise<void>;
 }
 
@@ -425,9 +472,15 @@ export interface StepDefaults {
 
 /** How an engine instance behaves. */
 export interface WorkflowEngineSettings {
-  /** How long a worker waits before looking again, when it found nothing to do. */
-  pollMs: number;
-  /** How long a worker waits after an unexpected error, such as a lost connection. */
+  /**
+   * How often the orchestrator hands saved messages to the message broker.
+   * A worker hears about new work up to this long after it appears.
+   */
+  relayIntervalMs: number;
+  /**
+   * How long a worker, or the orchestrator's relay, waits after an unexpected
+   * error, such as a lost connection.
+   */
   errorBackoffMs: number;
   /** How long close waits for running steps before force closing. */
   closeTimeoutMs: number;
@@ -458,7 +511,7 @@ export interface WorkflowEngineSettings {
 export type WorkflowEngineSettingsInput = Partial<WorkflowEngineSettings> &
   Pick<WorkflowEngineSettings, "timeoutMs">;
 
-/** A running configuration of the engine: its workflows, its storage and its settings. */
+/** A running configuration of the engine: its workflows, its storage, its message broker and its settings. */
 export interface WorkflowEngine {
   readonly registry: Registry;
   readonly settings: WorkflowEngineSettings;
@@ -486,7 +539,9 @@ export interface WorkflowEngine {
   /**
    * Runs a worker until the engine is closed. It does two jobs, one at a time:
    * running the code of runs that are marked for it, and claiming and running
-   * steps. With nothing to do, it looks again every pollMs.
+   * steps. With nothing to do, it waits to be told there is work, through the
+   * message broker, and looks by itself every 30 seconds in case a message
+   * was lost.
    */
   runWorker(options?: { workerId?: string }): Promise<void>;
   /**
@@ -494,7 +549,8 @@ export interface WorkflowEngine {
    * does two jobs: it makes steps whose worker stopped sending heartbeats ready
    * again, or fails them for good if they have no attempts left, and it starts
    * a run for each schedule of this engine's workflows that is due and not
-   * paused.
+   * paused. And every relayIntervalMs it hands the store's saved messages to
+   * the message broker, which is how workers hear there is work.
    */
   runOrchestrator(): Promise<void>;
   /**
@@ -546,7 +602,8 @@ export interface WorkflowEngine {
   };
   /**
    * Stops workers from claiming more steps, waits for the steps they are running
-   * for up to closeTimeoutMs, then closes the store. Safe to call more than once.
+   * for up to closeTimeoutMs, then closes the message broker and the store. Safe
+   * to call more than once.
    *
    * With force, closes without waiting. A step still running when the store
    * closes can't be interrupted, so its result is lost; once its lease expires,

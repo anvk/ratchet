@@ -8,6 +8,7 @@ import type {
   AdvanceRun,
   Claim,
   ClaimOrder,
+  EngineMessage,
   EventFields,
   FinalFailure,
   RunConcurrency,
@@ -1305,6 +1306,33 @@ async function fireDueSchedules({
   return started;
 }
 
+/**
+ * Hands the outbox's due messages to `publish` and deletes them, in one
+ * transaction: if `publish` throws, the delete is undone and the rows are
+ * there for the next call. If the commit fails after a publish went out, the
+ * message is published again: at least once, not exactly once.
+ *
+ * Every row means the same thing, so however many there are, one message is
+ * published. A second relay running at the same moment waits for this one's
+ * delete, and then finds those rows gone.
+ */
+async function relayMessages({
+  publish,
+}: {
+  publish: (message: EngineMessage) => Promise<void>;
+}): Promise<number> {
+  return db.transaction().execute(async (trx) => {
+    const rows = await trx
+      .deleteFrom("outbox")
+      // A retry's message waits here until its step can be claimed.
+      .where("available_at", "<=", sql<Date>`now()`)
+      .returning("id")
+      .execute();
+    if (rows.length > 0) await publish({ type: "work_ready" });
+    return rows.length;
+  });
+}
+
 export function createPostgresStore(): WorkflowStore {
   return {
     syncWorkflows,
@@ -1322,6 +1350,7 @@ export function createPostgresStore(): WorkflowStore {
     deleteSchedule,
     setSchedulePaused,
     fireDueSchedules,
+    relayMessages,
     close: () => db.destroy(),
   };
 }

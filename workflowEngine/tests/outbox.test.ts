@@ -3,7 +3,7 @@ import { advanceAll, advanceFor, defaults, startWorkers, stopWorkers, store } fr
 import assert from "node:assert/strict";
 import { after, before, beforeEach, test } from "node:test";
 import { sql } from "kysely";
-import { defineWorkflow, StepFailedError, type Claim } from "../src/index.ts";
+import { defineWorkflow, StepFailedError, type Claim, type EngineMessage } from "../src/index.ts";
 import { db } from "../src/stores/postgres/index.ts";
 
 /** One step after another. */
@@ -46,10 +46,10 @@ const catching = defineWorkflow({
 const all = [chain, fan, empty, catching];
 const advance = advanceFor(all);
 
-// No workers and no orchestrator: these tests call the store by hand and look
-// at what each call leaves in the outbox.
+// No workers, no orchestrator and no relay: these tests call the store by
+// hand and look at what each call leaves in the outbox.
 before(async () => {
-  await startWorkers(0);
+  await startWorkers(0, { relay: false });
   await store.syncWorkflows(all);
 });
 after(() => stopWorkers());
@@ -242,4 +242,76 @@ test("redriving a run saves a message, and cancelling one doesn't", async () => 
 
   assert.equal(await store.redriveRun({ runId }), true);
   assert.deepEqual(await messages(), [workReady]);
+});
+
+/** A publish function that records what it is given. */
+function recorder() {
+  const published: EngineMessage[] = [];
+  return { published, publish: async (message: EngineMessage) => void published.push(message) };
+}
+
+test("the relay publishes any number of waiting messages as one, and removes them", async () => {
+  for (let i = 0; i < 3; i++) await store.startRun({ definition: chain });
+  assert.equal((await messages()).length, 3);
+  const { published, publish } = recorder();
+
+  assert.equal(await store.relayMessages({ publish }), 3);
+  assert.deepEqual(published, [{ type: "work_ready" }]);
+  assert.deepEqual(await messages(), []);
+
+  assert.equal(await store.relayMessages({ publish }), 0);
+  assert.equal(published.length, 1, "with nothing waiting, nothing is published");
+});
+
+test("the relay leaves a retry's message until its backoff is over", async () => {
+  const { first } = await startAndClaim(chain);
+  await store.failStep({ claim: first, error: "Down", final: null, defaults, advance });
+  const { published, publish } = recorder();
+
+  assert.equal(await store.relayMessages({ publish }), 0);
+  assert.deepEqual(published, []);
+  assert.equal((await messages()).length, 1);
+
+  // The backoff is over.
+  await db
+    .updateTable("outbox")
+    .set({ available_at: sql<Date>`now()` })
+    .execute();
+  assert.equal(await store.relayMessages({ publish }), 1);
+  assert.deepEqual(published, [{ type: "work_ready" }]);
+});
+
+test("messages stay saved when publishing fails", async () => {
+  await store.startRun({ definition: chain });
+  await store.startRun({ definition: chain });
+
+  await assert.rejects(
+    store.relayMessages({
+      publish: async () => {
+        throw new Error("The broker is down");
+      },
+    }),
+    /The broker is down/,
+  );
+  assert.equal((await messages()).length, 2);
+
+  const { published, publish } = recorder();
+  assert.equal(await store.relayMessages({ publish }), 2);
+  assert.equal(published.length, 1);
+});
+
+test("relays running at once remove each message once", async () => {
+  for (let i = 0; i < 50; i++) await store.startRun({ definition: empty });
+  const { published, publish } = recorder();
+
+  const removed = await Promise.all(
+    Array.from({ length: 20 }, () => store.relayMessages({ publish })),
+  );
+
+  assert.equal(
+    removed.reduce((sum, count) => sum + count, 0),
+    50,
+  );
+  assert.ok(published.length >= 1);
+  assert.deepEqual(await messages(), []);
 });

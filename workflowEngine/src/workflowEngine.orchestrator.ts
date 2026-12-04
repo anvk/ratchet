@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type {
+  MessageBroker,
   ScheduledRun,
   ScheduleName,
   WorkflowDefinition,
@@ -9,7 +10,14 @@ import type {
 import { stepDefaults } from "./workflowEngine.utils.ts";
 
 /**
- * Does the jobs no worker can, until stopSignal fires. Every sweepIntervalMs:
+ * Does the jobs no worker can, until stopSignal fires.
+ *
+ * Every relayIntervalMs, the relay: the messages the store has saved are
+ * handed to the message broker, which is how workers hear there is work. A
+ * relay that fails leaves the messages saved, and is tried again after
+ * errorBackoffMs.
+ *
+ * Every sweepIntervalMs:
  *
  * - the lease sweep: each running step whose lease has expired becomes ready
  *   again, so another worker claims it, or fails for good if it has no
@@ -19,30 +27,48 @@ import { stepDefaults } from "./workflowEngine.utils.ts";
  * Either failing, because the store is unreachable, doesn't skip the other,
  * and both are tried again on the next round.
  *
+ * The relay runs beside those rounds, not in them, so a slow sweep never holds
+ * a message back.
+ *
  * Any number of orchestrators can run at once.
  */
 export async function runOrchestrator({
   store,
+  messageBroker,
   settings,
   stopSignal,
   workflows,
   scheduledRunFor,
 }: {
   store: WorkflowStore;
+  messageBroker: MessageBroker;
   settings: WorkflowEngineSettings;
   stopSignal: AbortSignal;
   workflows: WorkflowDefinition[];
   /** Works out a due schedule's run. See WorkflowStore.fireDueSchedules. */
   scheduledRunFor: (schedule: ScheduleName & { input: unknown }) => ScheduledRun;
 }) {
-  const { sweepIntervalMs } = settings;
+  const { sweepIntervalMs, relayIntervalMs, errorBackoffMs } = settings;
 
   /** Waits, but wakes up as soon as the orchestrator is told to stop. */
   const wait = (ms: number) => sleep(ms, undefined, { signal: stopSignal }).catch(() => {});
 
   console.log(
-    `[orchestrator] sweeping expired leases and firing due schedules every ${sweepIntervalMs}ms`,
+    `[orchestrator] relaying messages every ${relayIntervalMs}ms, sweeping expired leases and firing due schedules every ${sweepIntervalMs}ms`,
   );
+
+  async function relay() {
+    while (!stopSignal.aborted) {
+      try {
+        await store.relayMessages({ publish: (message) => messageBroker.publish(message) });
+        await wait(relayIntervalMs);
+      } catch (err) {
+        console.error("[orchestrator] relay failed:", err instanceof Error ? err.message : err);
+        await wait(errorBackoffMs);
+      }
+    }
+  }
+  const relaying = relay();
 
   while (!stopSignal.aborted) {
     try {
@@ -61,6 +87,7 @@ export async function runOrchestrator({
     }
     await wait(sweepIntervalMs);
   }
+  await relaying;
 
   console.log("[orchestrator] stopped");
 }

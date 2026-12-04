@@ -12,9 +12,11 @@ import {
   createWorkflowEngine,
   FINISHED_RUN_STATUSES,
   type AdvanceRun,
+  type MessageBroker,
   type StepDefaults,
   type WorkflowDefinition,
 } from "../src/index.ts";
+import { createPostgresMessageBroker } from "../src/messageBrokers/postgres/index.ts";
 import { createPostgresStore, db } from "../src/stores/postgres/index.ts";
 import { scheduledWorkflows, workflows } from "./fixtures/workflows.ts";
 
@@ -22,6 +24,14 @@ const WORKER = fileURLToPath(new URL("./fixtures/worker.ts", import.meta.url));
 const SCHEMA = fileURLToPath(new URL("../src/stores/postgres/schema.sql", import.meta.url));
 
 export const store = createPostgresStore();
+
+const broker = createPostgresMessageBroker();
+
+/**
+ * The message broker for every engine a test creates. Closing one of those
+ * engines leaves it open for the others; stopWorkers closes it.
+ */
+export const messageBroker: MessageBroker = { ...broker, close: async () => {} };
 
 /** Engine defaults for tests that call the store by hand, with a long lease and time limit. */
 export const defaults: StepDefaults = {
@@ -67,14 +77,36 @@ async function resetDatabase() {
   await test.end();
 }
 
-/** Workers are real separate processes, so they compete the way they do in production. */
-export async function startWorkers(count: number) {
+let relaying: Promise<void> | undefined;
+let stopRelay = false;
+
+/**
+ * Hands the store's saved messages to the broker every few milliseconds, as an
+ * orchestrator's relay does, but without the rest of an orchestrator: most
+ * tests want nothing sweeping leases or firing schedules behind their back.
+ */
+async function relay() {
+  while (!stopRelay) {
+    await store.relayMessages({ publish: (message) => broker.publish(message) });
+    await sleep(5);
+  }
+}
+
+/**
+ * Resets the database and starts this many workers. They are real separate
+ * processes, so they compete the way they do in production. Messages are
+ * relayed to them, and to workers a test runs itself, unless `relay` is false,
+ * for a test that looks at what is left in the outbox.
+ */
+export async function startWorkers(count: number, { relay: relayed = true } = {}) {
   await resetDatabase();
   await createWorkflowEngine({
     workflows: [...workflows, ...scheduledWorkflows],
     store,
+    messageBroker,
     settings: { timeoutMs: 60_000 },
   }).sync();
+  if (relayed) relaying = relay();
   for (let i = 1; i <= count; i++) {
     const worker = spawn(process.execPath, ["--import", "tsx", WORKER], {
       env: { ...process.env, WORKER_ID: `test-worker-${i}` },
@@ -92,7 +124,7 @@ export function signalWorker(workerId: string, signal: NodeJS.Signals) {
   worker.kill(signal);
 }
 
-/** Shuts down the workers and closes the database connection. */
+/** Shuts down the workers and the relay, and closes the broker and the database connection. */
 export async function stopWorkers() {
   await Promise.all(
     workers.map(
@@ -105,6 +137,9 @@ export async function stopWorkers() {
     ),
   );
   workers.length = 0;
+  stopRelay = true;
+  await relaying;
+  await broker.close();
   await store.close();
 }
 

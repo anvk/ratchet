@@ -5,9 +5,9 @@ What the engine promises. Each guarantee is backed by a test in
 
 A workflow is code: a function that asks for steps and returns the run's
 output. Workers run that code: the workflow's, to see what it asks for next,
-and the steps'. The guarantees about recovering lost steps and about schedules
-are kept by the orchestrator, so they hold while at least one orchestrator is
-running.
+and the steps'. The guarantees about recovering lost steps, about schedules and
+about relaying messages are kept by the orchestrator, so they hold while at
+least one orchestrator is running.
 
 ## Workflows as code
 
@@ -226,6 +226,24 @@ once.
   result that is refused.
 - **A retry's message waits with it.** It is saved with the failure, and is due
   at the moment the step can be claimed again.
+- **The orchestrator relays every saved message, at least once.** Every
+  `relayIntervalMs` it hands the due messages to the message broker and
+  deletes them, in one transaction. If publishing fails, they stay saved and
+  are tried again. A message can be published twice, never lost before it is
+  published.
+- **Any number of waiting messages are published as one.** They all mean the
+  same thing, so a backlog of thousands costs one publish.
+- **Several orchestrators relay safely.** Each saved message is removed by one
+  of them.
+- **A worker with nothing to do waits to be told.** It asks the store for work
+  when a `work_ready` message arrives, and has no timer that makes it ask
+  sooner. A message that arrives while it is asking makes it ask again, so the
+  work the message is about is never missed.
+- **A lost message makes work late, not stuck.** A worker also looks for work
+  by itself every 30 seconds. And the Postgres broker, after losing its
+  listening connection, connects again and tells its workers to look.
+- **A message decides nothing.** A worker that hears one runs its ordinary
+  loop. A repeated message, or one with no work behind it, changes nothing.
 
 ## Limitations
 
@@ -287,7 +305,14 @@ once.
 - **The engine can't tell when a workflow's code changes.** If you edit the
   code and leave `version` as it was, workers with either code work on the same
   runs, and a run in progress carries on with the new code.
-- **Idle workers ask the database for work every `pollMs`,** whether or not
-  there is any.
-- **Nothing reads the outbox or empties it.** Workers find work by asking the
-  store every `pollMs`, and the table grows by a row for each message.
+- **Workers hear about work only while an orchestrator is running.** With
+  none, messages stay in the outbox and workers find work on their 30-second
+  look.
+- **A worker hears about work up to `relayIntervalMs` after it appears,**
+  100ms by default.
+- **Every waiting worker wakes for one piece of work.** One of them gets it,
+  and the others ask the store and find nothing.
+- **The Postgres broker's listening connection must reach Postgres directly,**
+  not through a pooler that hands out connections per transaction.
+- **A worker can't start while the broker can't be reached.** `runWorker`
+  throws the connection error.

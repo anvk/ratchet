@@ -1,4 +1,4 @@
-import { startWorkers, stopWorkers, store, waitForFinish } from "./harness.ts";
+import { messageBroker, startWorkers, stopWorkers, store, waitForFinish } from "./harness.ts";
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -32,7 +32,8 @@ async function claimsWith({
   const engine = createWorkflowEngine({
     workflows,
     store: { ...store, close: async () => {} },
-    settings: { timeoutMs: 60_000, pollMs: 5, claimOrder: order },
+    messageBroker,
+    settings: { timeoutMs: 60_000, claimOrder: order },
   });
   for (let i = 1; i <= workerCount; i++) void engine.runWorker({ workerId: `worker-${i}` });
   await waitForFinish(runIds);
