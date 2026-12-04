@@ -58,9 +58,10 @@ test("what one Postgres broker publishes, another's subscriber receives", async 
     await receiver.subscribe((message) => received.push(message));
 
     await sender.publish({ type: "work_ready" });
+    await sender.publish({ type: "run_cancelled", runId: "a-run" });
 
-    await until(() => received.length === 1);
-    assert.deepEqual(received, [{ type: "work_ready" }]);
+    await until(() => received.length === 2);
+    assert.deepEqual(received, [{ type: "work_ready" }, { type: "run_cancelled", runId: "a-run" }]);
   } finally {
     await sender.close();
     await receiver.close();
@@ -130,5 +131,39 @@ test("a waiting worker retries a step once its backoff is over, and not before",
     `.execute(db);
     assert.equal(attempts, 2);
     assert.ok(rows[0].waited >= 150, `the retry came after ${rows[0].waited}ms`);
+  });
+});
+
+test("a step of a cancelled run is told long before its next heartbeat", async () => {
+  let started = () => {};
+  const stepStarted = new Promise<void>((resolve) => (started = resolve));
+  let abortedAt = 0;
+  const long = defineWorkflow({
+    name: "broker-cancelled",
+    version: "1",
+    run: (ctx) =>
+      ctx.step(
+        "long",
+        (step) =>
+          new Promise<void>((resolve) => {
+            step.abortSignal.addEventListener("abort", () => {
+              abortedAt = Date.now();
+              resolve();
+            });
+            started();
+          }),
+        // A heartbeat every 20 seconds.
+        { leaseMs: 60_000 },
+      ),
+  });
+  await withWorkerAndOrchestrator([long], async (engine) => {
+    const runId = await engine.startRun({ workflow: "broker-cancelled" });
+    await stepStarted;
+
+    const cancelledAt = Date.now();
+    assert.equal(await engine.cancelRun(runId), true);
+
+    await until(() => abortedAt > 0, 2000);
+    assert.ok(abortedAt - cancelledAt < 2000, `told after ${abortedAt - cancelledAt}ms`);
   });
 });

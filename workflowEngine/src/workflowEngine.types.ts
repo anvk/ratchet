@@ -255,6 +255,8 @@ export interface ScheduleName {
  * saves a `work_ready` message with it, for relayMessages to hand over. A step
  * that will retry can't be claimed until its backoff is over, so its message
  * is held back until then. Work that a worker takes as it is made saves none.
+ * Cancelling a run while a worker is running one of its steps saves a
+ * `run_cancelled` message with it.
  */
 export interface WorkflowStore {
   /** Saves each workflow's name and version, so runs of it can be started. Safe to repeat. */
@@ -347,8 +349,10 @@ export interface WorkflowStore {
    * Stops a run that hasn't finished, and returns whether it did. The run
    * becomes `cancelled` at once and its workflow's code is not run again. Its
    * unfinished steps are stopped as when a run finishes, and if it held a slot
-   * in a concurrency group, the slot goes to the oldest waiting run. Returns
-   * false, changing nothing, for a run that has finished or doesn't exist.
+   * in a concurrency group, the slot goes to the oldest waiting run. If a
+   * worker was running one of its steps, a `run_cancelled` message is saved
+   * for it. Returns false, changing nothing, for a run that has finished or
+   * doesn't exist.
    */
   cancelRun(request: { runId: string }): Promise<boolean>;
   /**
@@ -405,8 +409,8 @@ export interface WorkflowStore {
   }): Promise<number>;
   /**
    * Hands the saved messages that are due to `publish` and removes them. Any
-   * number of waiting `work_ready` messages are published as one. If `publish`
-   * throws, they stay saved for the next call, so a message can be published
+   * number of waiting `work_ready` messages are published as one, and one
+   * `run_cancelled` for each run that has any. If `publish` throws, they stay saved for the next call, so a message can be published
    * more than once but is never lost. Safe to call from several processes at
    * once. Returns how many saved messages it removed.
    */
@@ -422,8 +426,11 @@ export interface WorkflowStore {
  *
  * - `work_ready`: there may be a run to advance or a step to claim. It doesn't
  *   say which.
+ * - `run_cancelled`: this run was cancelled while a worker was running one of
+ *   its steps. That worker sends the step's heartbeat at once, which tells it
+ *   the step is no longer its own.
  */
-export type EngineMessage = { type: "work_ready" };
+export type EngineMessage = { type: "work_ready" } | { type: "run_cancelled"; runId: string };
 
 /**
  * Carries messages from the orchestrator to the workers, across processes. The
@@ -434,7 +441,8 @@ export type EngineMessage = { type: "work_ready" };
  * WorkflowStore.relayMessages), and only workers subscribe.
  *
  * A message may be lost: an idle worker also looks for work by itself every
- * 30 seconds. An implementation that knows it may have missed one, after a
+ * 30 seconds, and a worker running a step hears it was cancelled at its next
+ * heartbeat. An implementation that knows it may have missed one, after a
  * lost connection say, should tell its subscribers `work_ready` itself.
  */
 export interface MessageBroker {

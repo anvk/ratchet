@@ -235,10 +235,36 @@ test("a swept step saves a message, whether it is made ready or fails its run", 
   assert.deepEqual(await messages(), [workReady], "the run is marked for a worker");
 });
 
-test("redriving a run saves a message, and cancelling one doesn't", async () => {
+test("cancelling a run saves a message naming it, if a worker is running one of its steps", async () => {
   const { runId } = await startAndClaim(chain);
   assert.equal(await store.cancelRun({ runId }), true);
+  assert.deepEqual(await messages(), [{ type: "run_cancelled", heldMs: 0 }]);
+  const saved = await db.selectFrom("outbox").select("run_id").executeTakeFirstOrThrow();
+  assert.equal(saved.run_id, runId);
+  await clearOutbox();
+
+  assert.equal(await store.cancelRun({ runId }), false);
+  assert.deepEqual(await messages(), [], "a run that has finished isn't cancelled again");
+});
+
+test("cancelling a run no worker is working on saves no message", async () => {
+  const queued = await store.startRun({ definition: chain });
+  await clearOutbox();
+  assert.equal(await store.cancelRun({ runId: queued }), true);
+  assert.deepEqual(await messages(), [], "its code never ran");
+
+  // Its first step is ready, and nobody has claimed it.
+  const waiting = await store.startRun({ definition: chain });
+  await advanceAll(all);
+  await clearOutbox();
+  assert.equal(await store.cancelRun({ runId: waiting }), true);
   assert.deepEqual(await messages(), []);
+});
+
+test("redriving a run saves a message", async () => {
+  const { runId } = await startAndClaim(chain);
+  assert.equal(await store.cancelRun({ runId }), true);
+  await clearOutbox();
 
   assert.equal(await store.redriveRun({ runId }), true);
   assert.deepEqual(await messages(), [workReady]);
@@ -261,6 +287,42 @@ test("the relay publishes any number of waiting messages as one, and removes the
 
   assert.equal(await store.relayMessages({ publish }), 0);
   assert.equal(published.length, 1, "with nothing waiting, nothing is published");
+});
+
+test("the relay publishes one message for each cancelled run, beside the one about work", async () => {
+  const one = await startAndClaim(chain);
+  const two = await startAndClaim(chain);
+  await store.startRun({ definition: chain });
+  await store.startRun({ definition: chain });
+  await store.cancelRun({ runId: one.runId });
+  await store.cancelRun({ runId: two.runId });
+  const { published, publish } = recorder();
+
+  assert.equal(await store.relayMessages({ publish }), 4);
+  assert.equal(published.length, 3);
+  assert.deepEqual(
+    published[0],
+    { type: "work_ready" },
+    "two messages about work, published as one",
+  );
+  // The two cancelled runs are in no promised order.
+  assert.deepEqual(
+    new Set(published.slice(1)),
+    new Set<EngineMessage>([
+      { type: "run_cancelled", runId: one.runId },
+      { type: "run_cancelled", runId: two.runId },
+    ]),
+  );
+  assert.deepEqual(await messages(), []);
+});
+
+test("the relay publishes only cancel messages when no work is waiting", async () => {
+  const { runId } = await startAndClaim(chain);
+  await store.cancelRun({ runId });
+  const { published, publish } = recorder();
+
+  assert.equal(await store.relayMessages({ publish }), 1);
+  assert.deepEqual(published, [{ type: "run_cancelled", runId }]);
 });
 
 test("the relay leaves a retry's message until its backoff is over", async () => {

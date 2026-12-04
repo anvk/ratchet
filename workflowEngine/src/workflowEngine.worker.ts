@@ -18,6 +18,7 @@ import { stepDefaults } from "./workflowEngine.utils.ts";
 /**
  * Renews a claim's lease every third of it, until stopped. If a renewal finds
  * that this worker no longer owns the step, `signal` fires and renewals stop.
+ * `now` sends one without waiting for its turn.
  */
 function startHeartbeat({
   store,
@@ -29,7 +30,7 @@ function startHeartbeat({
   claim: Claim;
 }) {
   const leaseLost = new AbortController();
-  const timer = setInterval(() => {
+  const beat = () => {
     store
       .extendLease(claim)
       .then((owned) => {
@@ -43,8 +44,17 @@ function startHeartbeat({
       // A failed renewal isn't fatal: the next one may work. If they all fail,
       // the lease expires and the orchestrator gives the step to another worker.
       .catch((err) => console.error(`[${workerId}] heartbeat failed:`, err));
-  }, claim.leaseMs / 3);
-  return { signal: leaseLost.signal, stop: () => clearInterval(timer) };
+  };
+  const timer = setInterval(beat, claim.leaseMs / 3);
+  return { signal: leaseLost.signal, now: beat, stop: () => clearInterval(timer) };
+}
+
+/**
+ * The step a worker is running, if it is running one: its run, and how to send
+ * its heartbeat at once. A worker runs one step at a time.
+ */
+interface RunningStep {
+  current?: { runId: string; heartbeatNow: () => void };
 }
 
 /**
@@ -65,14 +75,16 @@ function startTimeout(timeoutMs: number) {
  * error is retried while it has attempts left. An attempt that runs past the
  * claim's `timeoutMs` is no longer waited for: its abortSignal fires and the
  * attempt fails like one that threw. When the step succeeds or fails
- * for good, the run is advanced as the result is recorded. Returns the run's
- * next step if the store handed it straight to this worker.
+ * for good, the run is advanced as the result is recorded. While the step's
+ * function is waited for, the step is in `running`. Returns the run's next
+ * step if the store handed it straight to this worker.
  */
 async function executeStep({
   registry,
   store,
   workerId,
   claim,
+  running,
   claimNext,
   defaults,
   advance,
@@ -81,6 +93,7 @@ async function executeStep({
   store: WorkflowStore;
   workerId: string;
   claim: Claim;
+  running: RunningStep;
   claimNext: boolean;
   defaults: StepDefaults;
   advance: AdvanceRun;
@@ -105,10 +118,12 @@ async function executeStep({
 
   const heartbeat = startHeartbeat({ store, workerId, claim });
   const timeout = startTimeout(claim.timeoutMs);
+  running.current = { runId: claim.runId, heartbeatNow: heartbeat.now };
   /** Called once the step's function is no longer waited for. */
   const stopWatching = () => {
     heartbeat.stop();
     timeout.stop();
+    running.current = undefined;
   };
   let output: unknown;
   try {
@@ -214,6 +229,11 @@ function createWakeUp(stopSignal: AbortSignal) {
  * running steps. When there is neither, it waits to be told `work_ready`
  * through the message broker. A message can be lost, so it also looks by
  * itself every IDLE_LOOK_MS.
+ *
+ * A `run_cancelled` message about the run whose step it is running makes it
+ * send that step's heartbeat at once. The heartbeat is what finds the step is
+ * no longer this worker's and fires its abortSignal; the message only saves
+ * the wait for the next one.
  */
 export async function runWorker({
   registry,
@@ -241,8 +261,10 @@ export async function runWorker({
   const wait = (ms: number) => sleep(ms, undefined, { signal: stopSignal }).catch(() => {});
 
   const wakeUp = createWakeUp(stopSignal);
+  const running: RunningStep = {};
   await messageBroker.subscribe((message) => {
     if (message.type === "work_ready") wakeUp.told();
+    else if (message.runId === running.current?.runId) running.current.heartbeatNow();
   });
 
   console.log(`[${workerId}] pid ${process.pid}, claim order ${claimOrder}`);
@@ -265,6 +287,7 @@ export async function runWorker({
           store,
           workerId,
           claim,
+          running,
           claimNext,
           defaults,
           advance,

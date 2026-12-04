@@ -98,8 +98,9 @@ least one orchestrator is running.
 - **A cancelled run isn't a failed run.** `cancelled` is a status of its own,
   with no failure reason.
 - **A worker still running a step of a cancelled run can't save its result.**
-  Its next heartbeat fails, the step's `abortSignal` fires, and what it returns
-  is refused.
+  It is told the run was cancelled and sends a heartbeat at once. The
+  heartbeat fails, the step's `abortSignal` fires, and what it returns is
+  refused.
 - **A run that has finished can't be cancelled.** Nothing changes.
 - **A cancelled run can be resumed,** like a failed one.
 - **A failed run can be resumed if a fix could cure it.** Redriving a run that
@@ -217,8 +218,8 @@ once.
   leaves a run to advance or a step to claim, the store saves a `work_ready`
   row in the `outbox` table in the same transaction. If the change isn't saved,
   neither is the message, and the other way round.
-- **A message says only that there is work.** It names no run and no step, so
-  it never decides who does what: claiming does.
+- **A `work_ready` message says only that there is work.** It names no run and
+  no step, so it never decides who does what: claiming does.
 - **Work a worker already holds gets no message.** A step its worker takes in
   the same transaction that made it ready saves none. Neither does a change
   that makes no work: a run that waits for its group, a run that finishes or
@@ -231,8 +232,15 @@ once.
   deletes them, in one transaction. If publishing fails, they stay saved and
   are tried again. A message can be published twice, never lost before it is
   published.
-- **Any number of waiting messages are published as one.** They all mean the
-  same thing, so a backlog of thousands costs one publish.
+- **Any number of waiting `work_ready` messages are published as one.** They
+  all mean the same thing, so a backlog of thousands costs one publish.
+- **Cancelling a run a worker is working on saves a `run_cancelled` message,**
+  naming the run, in the cancel's own transaction. A cancel that cuts off no
+  running step saves none. The relay publishes one for each run.
+- **A worker told its step's run was cancelled asks the store at once.** It
+  sends the step's heartbeat without waiting for the next one, and the
+  heartbeat's answer is what fires the step's `abortSignal`. A worker running
+  a step of another run, or no step, does nothing.
 - **Several orchestrators relay safely.** Each saved message is removed by one
   of them.
 - **A worker with nothing to do waits to be told.** It asks the store for work
@@ -242,8 +250,9 @@ once.
 - **A lost message makes work late, not stuck.** A worker also looks for work
   by itself every 30 seconds. And the Postgres broker, after losing its
   listening connection, connects again and tells its workers to look.
-- **A message decides nothing.** A worker that hears one runs its ordinary
-  loop. A repeated message, or one with no work behind it, changes nothing.
+- **A message decides nothing.** A worker that hears one asks the store: for
+  work, through its ordinary loop, or whether a step is still its own. A
+  repeated message, or one with nothing behind it, changes nothing.
 
 ## Limitations
 
@@ -277,12 +286,15 @@ once.
   step.
 - **A cancelled run can't clean up after itself.** Its code isn't run again,
   so nothing undoes the steps that had finished.
-- **A worker hears of a cancel at its next heartbeat,** up to a third of the
-  step's lease later. The run is over at once; the step's code may carry on
-  until then.
+- **A cancel reaches a running step only as fast as its message.** With no
+  orchestrator running, or if the message is lost, the worker hears at its
+  next heartbeat, up to a third of the step's lease later. The run is over at
+  once; the step's code may carry on until then.
+- **Only a cancel has a message.** A step still running when its run finishes
+  without it, or when its run is redriven, is told at its next heartbeat.
 - **A step can't be forced to stop.** A step that is no longer its worker's is
-  told through its `abortSignal`, at the worker's next heartbeat. Whether it
-  stops early is up to its code; either way its result is refused.
+  told through its `abortSignal`, when a heartbeat finds out. Whether it stops
+  early is up to its code; either way its result is refused.
 - **A workflow has rules it must keep.** It may only wait on `ctx`, and it
   must take the same path every time it is run with the same saved results, so
   the clock, random numbers and anything outside the process belong inside a
@@ -308,8 +320,8 @@ once.
 - **Workers hear about work only while an orchestrator is running.** With
   none, messages stay in the outbox and workers find work on their 30-second
   look.
-- **A worker hears about work up to `relayIntervalMs` after it appears,**
-  100ms by default.
+- **A worker hears about work, or a cancel, up to `relayIntervalMs` after it
+  is saved,** 100ms by default.
 - **Every waiting worker wakes for one piece of work.** One of them gets it,
   and the others ask the store and find nothing.
 - **The Postgres broker's listening connection must reach Postgres directly,**

@@ -22,7 +22,8 @@ const RECONNECT_MS = 1000;
  * Postgres hands a notification to every connection listening at that moment,
  * and keeps none for a connection that isn't there. If the listening
  * connection drops, this connects again by itself and tells every subscriber
- * `work_ready`, since it can't know what it missed.
+ * `work_ready`, since it can't know what it missed. A `run_cancelled` it
+ * missed isn't made up for: that worker hears at its step's next heartbeat.
  */
 export function createPostgresMessageBroker(): MessageBroker {
   const connectionString = process.env.DATABASE_URL;
