@@ -611,8 +611,8 @@ async function giveUpSlot({ trx, key }: { trx: Tx; key: string | null }) {
  * - The code is waiting for steps, sleeps or signals: each step it asked for
  *   that the run doesn't have becomes a ready step, with the settings it was
  *   asked for with. Each new sleep is saved with the moment it is over, and
- *   each new wait with the moment it times out, if it has one, with a message
- *   held back until then. The run is left marked for the first of those
+ *   each new wait with the moment it times out, with a message held back
+ *   until then. The run is left marked for the first of those
  *   moments, or for now if a signal is already saved for one of its waits.
  * - The code returned: the run succeeds, with what it returned as its output.
  * - The code threw, or broke a rule replaying depends on: the run fails, for
@@ -698,12 +698,12 @@ async function applyAdvance({
             kind: "wait",
             position: ++position,
             status: "waiting",
-            ready_at: timeoutMs === undefined ? null : fromNow(timeoutMs),
+            ready_at: fromNow(timeoutMs),
           })
           .execute();
         await emit({ trx, runId, type: "wait_started", stepName: name, detail: { timeoutMs } });
         // Held back until the time limit, when there is a run to advance.
-        if (timeoutMs !== undefined) await announceWork({ trx, inMs: timeoutMs });
+        await announceWork({ trx, inMs: timeoutMs });
         continue;
       }
       const { name, options } = asked;
@@ -794,7 +794,7 @@ async function applyAdvance({
 /**
  * Advances one run that is marked for now or earlier and is of a version in
  * `workflows`, and returns whether there was such a run. A run marked for
- * later is sleeping, or waiting with a time limit, and is left until then.
+ * later is sleeping, or waiting for a signal, and is left until then.
  *
  * The run is locked as it is picked, and one that another transaction holds is
  * passed over, so workers spread over the marked runs instead of queueing for

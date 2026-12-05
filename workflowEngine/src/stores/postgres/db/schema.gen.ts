@@ -86,7 +86,7 @@ export interface StepRuns {
   name: string;
   output: Json | null;
   position: number;
-  ready_at: Generated<Timestamp | null>;
+  ready_at: Generated<Timestamp>;
   run_id: string;
   started_at: Timestamp | null;
   status: Generated<StepRunStatus>;

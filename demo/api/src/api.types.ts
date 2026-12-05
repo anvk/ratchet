@@ -184,9 +184,9 @@ export interface Step {
   failure_reason: FailureReason | null;
   /**
    * When the step can be claimed. In the future while it waits to retry. For
-   * a sleep: when it is over. For a wait: when it times out, or null.
+   * a sleep: when it is over. For a wait: when it times out.
    */
-  ready_at: string | null;
+  ready_at: string;
   started_at: string | null;
   finished_at: string | null;
 }

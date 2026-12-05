@@ -66,24 +66,24 @@ export interface WorkflowContext<Input = unknown> {
    * worker is held meanwhile. A signal sent before the function asked is kept,
    * and returned at once.
    *
-   * With `timeoutMs`, counted from when the function first asks, the wait
-   * gives up after that long and returns null. Without it, it waits until the
-   * signal comes. Either way the outcome is saved once and is the same on
-   * every replay.
+   * Every wait has a time limit, `timeoutMs`, counted from when the function
+   * first asks. If no signal has come by then, the wait gives up and returns
+   * null. Either way the outcome is saved once and is the same on every
+   * replay.
    *
    * The name is the signal's name. It is used once in a run, as a step's is,
    * and a step, a sleep and a wait can't share one.
    */
   waitForSignal<Payload = unknown>(
     name: string,
-    options?: WaitOptions,
+    options: WaitOptions,
   ): Promise<{ payload: Payload } | null>;
 }
 
-/** The settings a wait for a signal may be given. */
+/** The settings a wait for a signal is given. */
 export interface WaitOptions {
-  /** How long to wait before giving up. A whole, positive number. Left out, the wait has no limit. */
-  timeoutMs?: number;
+  /** How long to wait before giving up. A whole, positive number. Required, so every wait ends. */
+  timeoutMs: number;
 }
 
 /**
@@ -131,11 +131,11 @@ export interface AskedSleep {
   ms: number;
 }
 
-/** A wait for a signal a function asked for, and its time limit if it gave one. */
+/** A wait for a signal a function asked for, and its time limit. */
 export interface AskedWait {
   kind: "wait";
   name: string;
-  timeoutMs?: number;
+  timeoutMs: number;
 }
 
 /** Something a function asked for. */
@@ -327,7 +327,7 @@ export interface ScheduleName {
  * first ends the run's waits, signals before time limits: a wait with a signal
  * to take becomes `succeeded` with that signal's payload, and one whose time
  * limit has passed becomes `timed_out`. Neither ever changes again. A run that
- * is waiting with a time limit is marked for that moment, as for a sleep. A
+ * is waiting is marked for the moment the wait times out, as for a sleep. A
  * wait that isn't over when its run finishes is skipped.
  *
  * A change that leaves work for a worker, a run to advance or a step to claim,
@@ -358,8 +358,8 @@ export interface WorkflowStore {
   /**
    * Advances a run that is marked for now or earlier and belongs to one of
    * these workflows, and returns whether there was one. A run that is
-   * sleeping, or waiting with a time limit, is marked for later, and is left
-   * until then. Only a run of a version in
+   * sleeping, or waiting for a signal, is marked for later, and is left until
+   * then. Only a run of a version in
    * `workflows` is taken, and two processes never advance the same run at
    * once. If `advance` throws, nothing changes and the run stays marked.
    */

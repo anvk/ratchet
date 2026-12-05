@@ -114,9 +114,11 @@ async function replay<Input>({
       if (!note(ask)) return never<void>();
       return savedFor(ask)?.status === "slept" ? Promise.resolve() : never<void>();
     },
-    waitForSignal<Payload>(name: string, options: WaitOptions = {}) {
+    waitForSignal<Payload>(name: string, options: WaitOptions) {
       type Outcome = { payload: Payload } | null;
-      const ask: Asked = { kind: "wait", name, timeoutMs: options.timeoutMs };
+      // The type requires options; a caller that isn't type-checked may leave
+      // them out, and is told so with the other problems.
+      const ask: Asked = { kind: "wait", name, timeoutMs: options?.timeoutMs };
       if (!note(ask)) return never<Outcome>();
 
       const saved = savedFor(ask);
@@ -152,7 +154,7 @@ function problemsWith(ask: Asked): string[] {
   const { name } = ask;
   if (ask.kind === "wait") {
     const { timeoutMs } = ask;
-    return timeoutMs === undefined || (Number.isSafeInteger(timeoutMs) && timeoutMs > 0)
+    return Number.isSafeInteger(timeoutMs) && timeoutMs > 0
       ? []
       : [`Wait ${name} needs a whole, positive timeoutMs`];
   }

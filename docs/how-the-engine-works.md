@@ -53,7 +53,7 @@ defineWorkflow({
 - `ctx.input`: what the run was started with, such as `{ forceOutcome: "clear" }`;
 - `ctx.step(name, fn, options)`: asks for a step, and waits for its result;
 - `ctx.sleep(name, ms)`: waits for an amount of time, without holding a worker (section 19);
-- `ctx.waitForSignal(name)`: waits for something outside to send the run a signal (section 20).
+- `ctx.waitForSignal(name, { timeoutMs })`: waits for something outside to send the run a signal (section 20).
 
 Whatever a step's function returns becomes the step's **output**, and `ctx.step` hands it back, which is how `validate-account` knows the amount from `receive-payment`. If the step's function throws, the step is **tried again** (section 11), and if it fails for good, `ctx.step` throws too. Whatever `run` returns is the **run's output**.
 
@@ -687,13 +687,13 @@ Whatever hears the answer, usually your API, sends it to the run:
 await engine.sendSignal({ runId, name: "approved", payload: { by: "ada" } });
 ```
 
-**A wait is saved the way a sleep is.** It is a row in `step_runs`, of the kind `wait`, with the status **`waiting`**. Nobody claims it and no worker is held. With a `timeoutMs` it also has the moment it gives up, and the run's mark and a held message are set to that moment, exactly as for a sleep. With none, the run isn't marked at all: nothing will happen to it until a signal comes.
+**A wait is saved the way a sleep is.** It is a row in `step_runs`, of the kind `wait`, with the status **`waiting`**. Nobody claims it and no worker is held. Every wait has a time limit, `timeoutMs`, so the row also has the moment the wait gives up, and the run's mark and a held message are set to that moment, exactly as for a sleep. The limit isn't optional: a signal that is never sent then shows up as a timeout the function has to deal with, and not as a run that waits for ever.
 
 **Sending a signal saves it, and nothing more.** `sendSignal` writes a row in the `signals` table. If the run is waiting for a signal of that name, it also marks the run to be advanced now and saves a `work_ready` message, so a worker picks the run up:
 
 ```
 signals:        [run A, "approved", { by: "ada" }]
-step_runs:      approved: WAITING      kind: wait
+step_runs:      approved: WAITING      kind: wait, gives up on the 4th at 12:00
 workflow_runs:  [run A: running, marked for now]
 ```
 
@@ -710,7 +710,7 @@ Then the function is replayed. `ctx.waitForSignal` hands back `{ payload }` for 
 
 **When the run ends first.** A wait that isn't over when its run finishes or is cancelled becomes `skipped`. A signal sent to a run that has finished is refused: `sendSignal` returns `false` and saves nothing. Resuming a run (section 11) keeps the waits that got their signal, with their payloads, and asks again for one that timed out, which then takes a signal that came in the meantime.
 
-**The rules.** A wait's name is the signal's name, and like any name it is used once in a run, so a run waits for a given signal once. In a loop, put the counter in the name, and send the signal under that name. A step, a sleep and a wait can't share a name. `timeoutMs` is a whole, positive number of milliseconds.
+**The rules.** A wait's name is the signal's name, and like any name it is used once in a run, so a run waits for a given signal once. In a loop, put the counter in the name, and send the signal under that name. A step, a sleep and a wait can't share a name. `timeoutMs` is required, and is a whole, positive number of milliseconds.
 
 ---
 

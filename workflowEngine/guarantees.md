@@ -242,7 +242,7 @@ once.
 ## Signals
 
 - **A workflow can wait for a signal, and no worker is held while it does.**
-  `ctx.waitForSignal(name)` saves the wait. Nothing runs it and nothing can
+  `ctx.waitForSignal(name, { timeoutMs })` saves the wait. Nothing runs it and nothing can
   claim it. `engine.sendSignal({ runId, name, payload })` sends the signal.
 - **A signal sent to a run that hasn't finished is saved,** whether or not the
   run is waiting for it yet. One sent before the workflow asks is handed over
@@ -255,10 +255,10 @@ once.
 - **A signal a run is waiting for makes it advance now.** The run is marked
   and a `work_ready` message is saved, in the transaction that saves the
   signal.
-- **A wait with `timeoutMs` gives up after that long,** counted from when the
-  workflow first asks, by the database's clock, and returns null. The run is
-  marked for that moment, with a message held back until then, as for a sleep.
-  A wait with none lasts until its signal comes.
+- **Every wait has a time limit, and gives up when it passes.** `timeoutMs`
+  is required. It is counted from when the workflow first asks, by the
+  database's clock, and a wait that reaches it returns null. The run is marked
+  for that moment, with a message held back until then, as for a sleep.
 - **A wait ends once, and stays as it ended.** Received or timed out, it is
   the same on every replay. A signal that comes after a wait timed out is not
   handed to that wait; it stays saved.
@@ -269,8 +269,8 @@ once.
 - **A redriven run keeps the waits that got their signal,** with their
   payloads. One that timed out is asked for again, with its full time limit,
   and takes a signal that was saved in the meantime.
-- **`timeoutMs` is a whole, positive number of milliseconds.** Anything else
-  fails the run with `workflow_error`.
+- **`timeoutMs` is a whole, positive number of milliseconds.** Anything else,
+  or none, fails the run with `workflow_error`.
 
 ## Messages
 
@@ -341,8 +341,8 @@ once.
   again, put a counter in the name and send the signal under that name.
 - **A signal no wait takes stays saved, unread.** Nothing reports a signal
   whose name no wait of the run ever asks for.
-- **A wait with no time limit, whose signal never comes, never ends.** Its run
-  stays `running` until it is cancelled.
+- **A wait can't be told to wait for ever.** A workflow that means that gives
+  a very long `timeoutMs`.
 - **A wait's time limit ends a little late,** as a sleep does, and a signal is
   handed over up to `relayIntervalMs` after it is sent.
 - **A new database has no schedules.** They live only in the database, so

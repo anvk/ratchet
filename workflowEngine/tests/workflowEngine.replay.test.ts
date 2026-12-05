@@ -555,16 +555,17 @@ test("locate finds a step's code behind a sleep that is over, and not behind one
 const waiting: SavedStep = { status: "waiting" };
 const received = (payload: unknown): SavedStep => ({ status: "received", payload });
 const timedOut: SavedStep = { status: "timed_out" };
+const limit = { timeoutMs: 5000 };
 
 test("a function parks on a wait until its signal is saved, and is handed the payload", async () => {
   const run: WorkflowFunction = async (ctx) => {
-    const approval = await ctx.waitForSignal<{ by: string }>("approved");
+    const approval = await ctx.waitForSignal<{ by: string }>("approved", { timeoutMs: 5000 });
     return approval?.payload.by;
   };
 
   assert.deepEqual(await advance(requestFor(run)), {
     kind: "parked",
-    requested: [{ kind: "wait", name: "approved", timeoutMs: undefined }],
+    requested: [{ kind: "wait", name: "approved", timeoutMs: 5000 }],
     waitingOn: ["approved"],
   });
   assert.deepEqual(await advance(requestFor(run, { approved: waiting })), {
@@ -599,8 +600,15 @@ test("a wait that timed out hands back null, and one that got a null payload doe
   });
 });
 
-test("a wait needs a whole, positive timeoutMs if it has one", async () => {
-  for (const timeoutMs of [0, -1, 1.5, Number.NaN, "100" as unknown as number]) {
+test("a wait needs a whole, positive timeoutMs", async () => {
+  for (const timeoutMs of [
+    undefined as unknown as number,
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    "100" as unknown as number,
+  ]) {
     assert.deepEqual(
       await advance(requestFor((ctx) => ctx.waitForSignal("approved", { timeoutMs }))),
       {
@@ -613,8 +621,19 @@ test("a wait needs a whole, positive timeoutMs if it has one", async () => {
   }
 });
 
+test("a wait asked for with no options at all fails the run, it doesn't throw", async () => {
+  const untyped = (ctx: { waitForSignal(name: string): Promise<unknown> }) =>
+    ctx.waitForSignal("approved");
+
+  assert.deepEqual(await advance(requestFor(untyped as unknown as WorkflowFunction)), {
+    kind: "failed",
+    reason: "workflow_error",
+    error: "Wait approved needs a whole, positive timeoutMs",
+  });
+});
+
 test("a wait needs a name of its own", async () => {
-  assert.deepEqual(await advance(requestFor((ctx) => ctx.waitForSignal(""))), {
+  assert.deepEqual(await advance(requestFor((ctx) => ctx.waitForSignal("", limit))), {
     kind: "failed",
     reason: "workflow_error",
     error: "A step, sleep or wait needs a name",
@@ -622,7 +641,7 @@ test("a wait needs a name of its own", async () => {
   assert.deepEqual(
     await advance(
       requestFor(async (ctx) => {
-        await Promise.all([ctx.waitForSignal("same"), ctx.waitForSignal("same")]);
+        await Promise.all([ctx.waitForSignal("same", limit), ctx.waitForSignal("same", limit)]);
       }),
     ),
     { kind: "failed", reason: "workflow_error", error: "A name was used more than once: same" },
@@ -635,7 +654,7 @@ test("a wait asked for where a step or sleep is saved, or the other way round, f
   const expected = { kind: "failed", reason: "nondeterministic", error };
   for (const saved of [open, succeeded(1), failed(), sleeping, slept]) {
     assert.deepEqual(
-      await advance(requestFor((ctx) => ctx.waitForSignal("it"), { it: saved })),
+      await advance(requestFor((ctx) => ctx.waitForSignal("it", limit), { it: saved })),
       expected,
     );
   }
@@ -656,7 +675,7 @@ test("a function that takes a different path once a wait is over fails the run a
   // the path, and the other being over later changes it.
   const run: WorkflowFunction = async (ctx) => {
     const winner = await Promise.race([
-      ctx.waitForSignal("approved").then(() => "approved"),
+      ctx.waitForSignal("approved", limit).then(() => "approved"),
       ctx.sleep("deadline", 100).then(() => "late"),
     ]);
     if (winner === "late") await ctx.step("escalate", mustNotRun);

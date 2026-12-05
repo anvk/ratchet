@@ -17,10 +17,10 @@ import { createWorkflowEngine, defineWorkflow, type Claim } from "../src/index.t
 import { db } from "../src/stores/postgres/index.ts";
 
 interface ApprovalInput {
-  timeoutMs?: number;
+  timeoutMs: number;
 }
 
-/** A step, then a wait for `approved`, with the input's time limit if it has one. */
+/** A step, then a wait for `approved`, with the input's time limit. */
 const approval = defineWorkflow<ApprovalInput>({
   name: "signals-approval",
   version: "1",
@@ -32,12 +32,15 @@ const approval = defineWorkflow<ApprovalInput>({
   },
 });
 
-/** A wait with no time limit and a sleep, asked for together. */
+/** A wait and a sleep that is over before the wait's time limit, asked for together. */
 const beside = defineWorkflow({
   name: "signals-beside",
   version: "1",
   async run(ctx) {
-    const [signal] = await Promise.all([ctx.waitForSignal("go"), ctx.sleep("pause", 60_000)]);
+    const [signal] = await Promise.all([
+      ctx.waitForSignal("go", { timeoutMs: 120_000 }),
+      ctx.sleep("pause", 60_000),
+    ]);
     return signal?.payload;
   },
 });
@@ -131,8 +134,8 @@ async function passTime(runId: string, name: string) {
 }
 
 /** Starts an approval run and takes it to where it is waiting for its signal. */
-async function startWaiting(input: ApprovalInput = {}) {
-  const runId = await store.startRun({ definition: approval, input });
+async function startWaiting(timeoutMs = 60_000) {
+  const runId = await store.startRun({ definition: approval, input: { timeoutMs } });
   await advanceAll(all);
   await finish(await claim());
   return runId;
@@ -141,9 +144,9 @@ async function startWaiting(input: ApprovalInput = {}) {
 const approve = (runId: string, payload?: unknown) =>
   store.sendSignal({ runId, name: "approved", payload });
 
-test("a run that asks for a signal is saved as waiting, and holds no worker", async () => {
+test("a run that asks for a signal is saved as waiting, marked for its time limit, and holds no worker", async () => {
   await db.deleteFrom("outbox").execute();
-  const runId = await store.startRun({ definition: approval });
+  const runId = await store.startRun({ definition: approval, input: { timeoutMs: 60_000 } });
   await advanceAll(all);
   const first = await claim();
   await db.deleteFrom("outbox").execute();
@@ -155,9 +158,16 @@ test("a run that asks for a signal is saved as waiting, and holds no worker", as
   ]);
   const run = await runRow(runId);
   assert.equal(run.status, "running");
-  assert.equal(run.dueInS, null, "a wait with no time limit marks the run for nothing");
+  assert.equal(run.dueInS, 60);
   assert.deepEqual(await eventsFor(runId, "approved"), ["wait_started"]);
-  assert.deepEqual(await db.selectFrom("outbox").select("type").execute(), []);
+
+  // One message, held back until the limit, which is also the run's mark.
+  const { rows: saved } = await sql<{ type: string; atLimit: boolean; marked: boolean }>`
+    SELECT o.type, o.available_at = sr.ready_at AS "atLimit", r.advance_at = sr.ready_at AS marked
+    FROM outbox o, step_runs sr JOIN workflow_runs r ON r.id = sr.run_id
+    WHERE sr.run_id = ${runId} AND sr.name = 'approved'
+  `.execute(db);
+  assert.deepEqual(saved, [{ type: "work_ready", atLimit: true, marked: true }]);
 
   assert.equal(await store.advanceRun({ workflows: all, advance }), false);
   assert.equal(
@@ -194,7 +204,7 @@ test("a signal the run is waiting for marks it, and its next advance hands the p
 });
 
 test("a signal sent before the run asks for it is kept, and taken when it asks", async () => {
-  const runId = await store.startRun({ definition: approval });
+  const runId = await store.startRun({ definition: approval, input: { timeoutMs: 60_000 } });
   await advanceAll(all);
   const first = await claim();
 
@@ -220,7 +230,7 @@ test("a signal sent before the run asks for it is kept, and taken when it asks",
 });
 
 test("a signal with no payload hands over null, which isn't a timeout", async () => {
-  const runId = await startWaiting({ timeoutMs: 60_000 });
+  const runId = await startWaiting();
   await approve(runId);
   await advanceAll(all);
 
@@ -232,7 +242,7 @@ test("a signal of another name is kept, and leaves the wait and the run as they 
 
   assert.equal(await store.sendSignal({ runId, name: "rejected", payload: 1 }), true);
 
-  assert.equal((await runRow(runId)).dueInS, null);
+  assert.equal((await runRow(runId)).dueInS, 60, "still marked for its time limit only");
   assert.equal(await store.advanceRun({ workflows: all, advance }), false);
   assert.equal((await rows(runId))[1].status, "waiting");
   assert.deepEqual(await savedSignals(runId), [{ name: "rejected", payload: 1 }]);
@@ -248,26 +258,8 @@ test("a wait takes the oldest signal of its name, and the rest stay saved", asyn
   assert.deepEqual(await savedSignals(runId), [{ name: "approved", payload: "second" }]);
 });
 
-test("a wait with a time limit marks the run for it, with one message held back until then", async () => {
-  await db.deleteFrom("outbox").execute();
-  const runId = await store.startRun({ definition: approval, input: { timeoutMs: 60_000 } });
-  await advanceAll(all);
-  const first = await claim();
-  await db.deleteFrom("outbox").execute();
-  await finish(first);
-
-  assert.equal((await runRow(runId)).dueInS, 60);
-  const { rows: saved } = await sql<{ type: string; atLimit: boolean; marked: boolean }>`
-    SELECT o.type, o.available_at = sr.ready_at AS "atLimit", r.advance_at = sr.ready_at AS marked
-    FROM outbox o, step_runs sr JOIN workflow_runs r ON r.id = sr.run_id
-    WHERE sr.run_id = ${runId} AND sr.name = 'approved'
-  `.execute(db);
-  assert.deepEqual(saved, [{ type: "work_ready", atLimit: true, marked: true }]);
-  assert.equal(await store.advanceRun({ workflows: all, advance }), false);
-});
-
 test("a wait whose time limit passes times out, and the workflow is handed null", async () => {
-  const runId = await startWaiting({ timeoutMs: 60_000 });
+  const runId = await startWaiting();
   await passTime(runId, "approved");
 
   assert.equal(await store.advanceRun({ workflows: all, advance }), true);
@@ -285,7 +277,7 @@ test("a wait whose time limit passes times out, and the workflow is handed null"
 });
 
 test("a signal that comes before a wait is ended beats a time limit that has passed", async () => {
-  const runId = await startWaiting({ timeoutMs: 60_000 });
+  const runId = await startWaiting();
   await passTime(runId, "approved");
   await approve(runId, "just in time");
 
@@ -349,7 +341,7 @@ test("a signal for a run that has finished, or doesn't exist, is refused and not
 });
 
 test("cancelling a waiting run skips its wait", async () => {
-  const runId = await startWaiting({ timeoutMs: 60_000 });
+  const runId = await startWaiting();
 
   assert.equal(await store.cancelRun({ runId }), true);
 
@@ -382,7 +374,7 @@ test("a redriven run keeps the payload of a wait that got its signal", async () 
 test("a redriven run asks again for a wait that timed out, and takes a signal that came since", async () => {
   // Timed out, and then cancelled while a step ran. Here the step is the run's
   // first, so the run is put there by hand: timed out, with a late signal saved.
-  const runId = await startWaiting({ timeoutMs: 60_000 });
+  const runId = await startWaiting();
   await db
     .updateTable("step_runs")
     .set({ status: "timed_out", finished_at: sql<Date>`now()` })
@@ -423,7 +415,10 @@ test("a worker carries a run through a wait once its signal is sent, and through
   });
   const worker = engine.runWorker({ workerId: "waiter" });
   try {
-    const signalled = await engine.startRun({ workflow: "signals-approval" });
+    const signalled = await engine.startRun({
+      workflow: "signals-approval",
+      input: { timeoutMs: 60_000 },
+    });
     const limited = await engine.startRun({
       workflow: "signals-approval",
       input: { timeoutMs: 400 },

@@ -100,8 +100,8 @@ CREATE TABLE workflow_runs (
   -- when something has happened that it should see: the run was created or
   -- redriven (and, in a group, given a slot), a step failed for good with no
   -- worker at hand, or a signal came that it is waiting for. Later, for a run
-  -- that is sleeping or waiting with a time limit: when the first of those is
-  -- over. A worker with the run's version runs the code and sets it again.
+  -- that is sleeping or waiting for a signal: when the first sleep is over or
+  -- wait times out. A worker with the run's version runs the code and sets it again.
   advance_at  timestamptz,
   -- What the workflow's code returned. Null until the run succeeds.
   output      jsonb,
@@ -171,8 +171,8 @@ CREATE TABLE step_runs (
   output      jsonb,
   error       text,
   -- When a ready step can be claimed. For a sleep: when it is over. For a
-  -- wait: when it times out, or null for one with no time limit.
-  ready_at    timestamptz DEFAULT now(),
+  -- wait: when it times out.
+  ready_at    timestamptz NOT NULL DEFAULT now(),
   started_at  timestamptz,
   finished_at timestamptz,
   -- While running: the worker owns the step until then, unless it extends the
@@ -185,7 +185,6 @@ CREATE TABLE step_runs (
   CHECK (kind <> 'sleep' OR status IN ('sleeping', 'succeeded', 'skipped')),
   CHECK (status NOT IN ('waiting', 'timed_out') OR kind = 'wait'),
   CHECK (kind <> 'wait' OR status IN ('waiting', 'succeeded', 'timed_out', 'skipped')),
-  CHECK (ready_at IS NOT NULL OR kind = 'wait'),
   UNIQUE (run_id, name),
   UNIQUE (run_id, position)
 );
