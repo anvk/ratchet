@@ -264,8 +264,8 @@ async function insertRun({
 }
 
 /**
- * What a run has saved about its steps and sleeps, by name, as its workflow's
- * code is handed it. A step that is ready or running is `open`.
+ * What a run has saved about its steps, sleeps and waits, by name, as its
+ * workflow's code is handed it. A step that is ready or running is `open`.
  */
 async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
   const rows = await trx
@@ -279,6 +279,12 @@ async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
     if (row.kind === "sleep") {
       if (row.status === "sleeping") saved[row.name] = { status: "sleeping" };
       else if (row.status === "succeeded") saved[row.name] = { status: "slept" };
+    } else if (row.kind === "wait") {
+      if (row.status === "waiting") saved[row.name] = { status: "waiting" };
+      else if (row.status === "timed_out") saved[row.name] = { status: "timed_out" };
+      else if (row.status === "succeeded") {
+        saved[row.name] = { status: "received", payload: row.output };
+      }
     } else if (row.status === "succeeded") {
       saved[row.name] = { status: "succeeded", output: row.output };
     } else if (row.status === "failed") {
@@ -490,7 +496,7 @@ async function stopUnfinishedSteps({
       lease_expires_at: null,
     })
     .where("run_id", "=", runId)
-    .where("status", "in", ["ready", "running", "sleeping"])
+    .where("status", "in", ["ready", "running", "sleeping", "waiting"])
     .returning(["name", "kind", "position", "status", "attempt", "worker_id"])
     .execute();
   steps.sort((a, b) => a.position - b.position);
@@ -513,6 +519,81 @@ async function stopUnfinishedSteps({
 }
 
 /**
+ * Ends every sleep and wait of a run that is over, before its code runs. This
+ * is the only thing that ends one, and what it saves never changes again. Call
+ * it with the run locked.
+ *
+ * - A sleep whose time has passed becomes `succeeded`.
+ * - A wait with a signal of its name saved takes the oldest: the signal's row
+ *   is deleted and its payload becomes the wait's output.
+ * - A wait still waiting whose time limit has passed becomes `timed_out`.
+ *
+ * Signals come before time limits, so a signal that got here before the wait
+ * was ended is never lost to a time limit that passed meanwhile.
+ */
+async function endSleepsAndWaits({ trx, runId }: { trx: Tx; runId: string }) {
+  const slept = await trx
+    .updateTable("step_runs")
+    .set({ status: "succeeded", finished_at: sql<Date>`now()` })
+    .where("run_id", "=", runId)
+    .where("status", "=", "sleeping")
+    .where("ready_at", "<=", sql<Date>`now()`)
+    .returning(["name", "position"])
+    .execute();
+  slept.sort((a, b) => a.position - b.position);
+  for (const sleep of slept) {
+    await emit({ trx, runId, type: "sleep_finished", stepName: sleep.name });
+  }
+
+  const waiting = await trx
+    .selectFrom("step_runs")
+    .select(["id", "name"])
+    .where("run_id", "=", runId)
+    .where("status", "=", "waiting")
+    .orderBy("position")
+    .execute();
+  for (const wait of waiting) {
+    const signal = await trx
+      .deleteFrom("signals")
+      .where("id", "=", (eb) =>
+        eb
+          .selectFrom("signals")
+          .select("id")
+          .where("run_id", "=", runId)
+          .where("name", "=", wait.name)
+          .orderBy("id")
+          .limit(1),
+      )
+      .returning("payload")
+      .executeTakeFirst();
+    if (!signal) continue;
+    await trx
+      .updateTable("step_runs")
+      .set({
+        status: "succeeded",
+        output: JSON.stringify(signal.payload),
+        finished_at: sql<Date>`now()`,
+      })
+      .where("id", "=", wait.id)
+      .execute();
+    await emit({ trx, runId, type: "wait_finished", stepName: wait.name });
+  }
+
+  const timedOut = await trx
+    .updateTable("step_runs")
+    .set({ status: "timed_out", finished_at: sql<Date>`now()` })
+    .where("run_id", "=", runId)
+    .where("status", "=", "waiting")
+    .where("ready_at", "<=", sql<Date>`now()`)
+    .returning(["name", "position"])
+    .execute();
+  timedOut.sort((a, b) => a.position - b.position);
+  for (const wait of timedOut) {
+    await emit({ trx, runId, type: "wait_timed_out", stepName: wait.name });
+  }
+}
+
+/**
  * Lets the waiting runs of a group take the slot a run has just given up, if
  * the run was in a group. Call it with the run locked.
  */
@@ -527,11 +608,12 @@ async function giveUpSlot({ trx, key }: { trx: Tx; key: string | null }) {
  * acts on what the code does. Returns the steps it made claimable, in the order
  * the code asked for them. Call it with the run locked.
  *
- * - The code is waiting for steps or sleeps: each step it asked for that the
- *   run doesn't have becomes a ready step, with the settings it was asked for
- *   with. Each new sleep is saved with the moment it is over, and a message
- *   held back until then. The run is left marked for the first moment one of
- *   its sleeps is over.
+ * - The code is waiting for steps, sleeps or signals: each step it asked for
+ *   that the run doesn't have becomes a ready step, with the settings it was
+ *   asked for with. Each new sleep is saved with the moment it is over, and
+ *   each new wait with the moment it times out, with a message held back
+ *   until then. The run is left marked for the first of those
+ *   moments, or for now if a signal is already saved for one of its waits.
  * - The code returned: the run succeeds, with what it returned as its output.
  * - The code threw, or broke a rule replaying depends on: the run fails, for
  *   the reason the decision gives.
@@ -540,8 +622,8 @@ async function giveUpSlot({ trx, key }: { trx: Tx; key: string | null }) {
  * step that hasn't finished is stopped, and if the run is in a concurrency
  * group, its slot goes to the group's oldest waiting run.
  *
- * Before the code runs, every sleep of the run whose time has passed becomes
- * `succeeded`: that is the only thing that ends a sleep.
+ * Before the code runs, the run's sleeps and waits that are over are ended:
+ * see endSleepsAndWaits.
  *
  * A run that has already finished is left alone.
  */
@@ -562,20 +644,7 @@ async function applyAdvance({
     .executeTakeFirstOrThrow();
   if (run.finished_at !== null) return [];
 
-  // A sleep is over from the first advance after its time, and stays over.
-  const slept = await trx
-    .updateTable("step_runs")
-    .set({ status: "succeeded", finished_at: sql<Date>`now()` })
-    .where("run_id", "=", runId)
-    .where("status", "=", "sleeping")
-    .where("ready_at", "<=", sql<Date>`now()`)
-    .returning(["name", "position"])
-    .execute();
-  slept.sort((a, b) => a.position - b.position);
-  for (const sleep of slept) {
-    await emit({ trx, runId, type: "sleep_finished", stepName: sleep.name });
-  }
-
+  await endSleepsAndWaits({ trx, runId });
   const { rows, saved } = await savedSteps({ trx, runId });
   const decision = await advance({ workflow: run.workflow, runId, input: run.input, steps: saved });
 
@@ -619,6 +688,24 @@ async function applyAdvance({
         await announceWork({ trx, inMs: asked.ms });
         continue;
       }
+      if (asked.kind === "wait") {
+        const { name, timeoutMs } = asked;
+        await trx
+          .insertInto("step_runs")
+          .values({
+            run_id: runId,
+            name,
+            kind: "wait",
+            position: ++position,
+            status: "waiting",
+            ready_at: fromNow(timeoutMs),
+          })
+          .execute();
+        await emit({ trx, runId, type: "wait_started", stepName: name, detail: { timeoutMs } });
+        // Held back until the time limit, when there is a run to advance.
+        await announceWork({ trx, inMs: timeoutMs });
+        continue;
+      }
       const { name, options } = asked;
       const step = await trx
         .insertInto("step_runs")
@@ -636,8 +723,25 @@ async function applyAdvance({
       await emit({ trx, runId, type: "step_ready", stepName: name });
       readied.push({ id: step.id, name });
     }
-    // The run is next due when the first of its sleeps is over, whatever its
-    // steps do meanwhile: a step that finishes advances the run itself.
+    // A signal sent before its wait was asked for is already saved. The code
+    // has to run once more to be handed it.
+    const early = await trx
+      .selectFrom("step_runs as sr")
+      .innerJoin("signals as s", (join) =>
+        join.onRef("s.run_id", "=", "sr.run_id").onRef("s.name", "=", "sr.name"),
+      )
+      .select("sr.id")
+      .where("sr.run_id", "=", runId)
+      .where("sr.status", "=", "waiting")
+      .limit(1)
+      .executeTakeFirst();
+    if (early) {
+      await markForAdvance({ trx, runId });
+      return readied;
+    }
+    // Otherwise the run is next due when the first of its sleeps is over or
+    // its waits times out, whatever its steps do meanwhile: a step that
+    // finishes advances the run itself.
     await trx
       .updateTable("workflow_runs")
       .set((eb) => ({
@@ -645,7 +749,7 @@ async function applyAdvance({
           .selectFrom("step_runs")
           .select((sb) => sb.fn.min("ready_at").as("first"))
           .where("run_id", "=", runId)
-          .where("status", "=", "sleeping"),
+          .where("status", "in", ["sleeping", "waiting"]),
       }))
       .where("id", "=", runId)
       .execute();
@@ -690,7 +794,7 @@ async function applyAdvance({
 /**
  * Advances one run that is marked for now or earlier and is of a version in
  * `workflows`, and returns whether there was such a run. A run marked for
- * later is sleeping, and is left until then.
+ * later is sleeping, or waiting for a signal, and is left until then.
  *
  * The run is locked as it is picked, and one that another transaction holds is
  * passed over, so workers spread over the marked runs instead of queueing for
@@ -714,7 +818,7 @@ async function advanceRun({
         .selectFrom("workflow_runs as r")
         .innerJoin("workflows as w", "w.id", "r.workflow_id")
         .select("r.id")
-        // A sleeping run is marked for later, and isn't due until then.
+        // A run marked for later isn't due until then.
         .where("r.advance_at", "<=", sql<Date>`now()`)
         .where(versionIn(workflows))
         .orderBy("r.advance_at")
@@ -1096,6 +1200,54 @@ async function cancelRun({ runId }: { runId: string }): Promise<boolean> {
 }
 
 /**
+ * Saves a signal for a run that hasn't finished, and returns whether it did.
+ * The signal isn't handed to a wait here: the run's next advance does that. If
+ * a wait of this name is waiting, the run is marked to be advanced now. If
+ * none is, the signal stays saved until the run's code asks for it.
+ *
+ * Under the run's lock, so it takes turns with an advance: the wait is either
+ * saved already, and found here, or saved afterwards, by an advance that finds
+ * the signal.
+ */
+async function sendSignal({
+  runId,
+  name,
+  payload,
+}: {
+  runId: string;
+  name: string;
+  payload: unknown;
+}): Promise<boolean> {
+  return db.transaction().execute(async (trx) => {
+    // Lock and read in one query: lockRun throws when the row is missing.
+    const run = await trx
+      .selectFrom("workflow_runs")
+      .select("finished_at")
+      .where("id", "=", runId)
+      .forNoKeyUpdate()
+      .executeTakeFirst();
+    if (!run || run.finished_at !== null) return false;
+
+    await trx
+      .insertInto("signals")
+      // undefined, what a signal sent with no payload has, can't be saved as JSON.
+      .values({ run_id: runId, name, payload: JSON.stringify(payload ?? null) })
+      .execute();
+    await emit({ trx, runId, type: "signal_received", detail: { signal: name } });
+
+    const waiting = await trx
+      .selectFrom("step_runs")
+      .select("id")
+      .where("run_id", "=", runId)
+      .where("name", "=", name)
+      .where("status", "=", "waiting")
+      .executeTakeFirst();
+    if (waiting) await markForAdvance({ trx, runId });
+    return true;
+  });
+}
+
+/**
  * The database's clock right now, not as of the transaction's start, which can
  * be earlier than a row lock was won. Schedules are timed by it, never by the
  * process's.
@@ -1429,6 +1581,7 @@ export function createPostgresStore(): WorkflowStore {
     sweepExpiredLeases,
     redriveRun,
     cancelRun,
+    sendSignal,
     createSchedule,
     updateSchedule,
     deleteSchedule,

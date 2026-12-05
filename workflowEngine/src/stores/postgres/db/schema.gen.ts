@@ -25,9 +25,9 @@ export type JsonPrimitive = boolean | number | string | null;
 
 export type JsonValue = JsonArray | JsonObject | JsonPrimitive;
 
-export type StepKind = "sleep" | "step";
+export type StepKind = "sleep" | "step" | "wait";
 
-export type StepRunStatus = "failed" | "ready" | "running" | "skipped" | "sleeping" | "succeeded";
+export type StepRunStatus = "failed" | "ready" | "running" | "skipped" | "sleeping" | "succeeded" | "timed_out" | "waiting";
 
 export type Timestamp = ColumnType<Date, Date | string, Date | string>;
 
@@ -62,6 +62,14 @@ export interface Schedules {
   next_fire_at: Timestamp | null;
   paused_at: Timestamp | null;
   workflow: string;
+}
+
+export interface Signals {
+  created_at: Generated<Timestamp>;
+  id: Generated<Int8>;
+  name: string;
+  payload: Generated<Json>;
+  run_id: string;
 }
 
 export interface StepRuns {
@@ -118,6 +126,7 @@ export interface DB {
   events: Events;
   outbox: Outbox;
   schedules: Schedules;
+  signals: Signals;
   step_runs: StepRuns;
   workflow_runs: WorkflowRuns;
   workflows: Workflows;

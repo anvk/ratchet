@@ -60,6 +60,30 @@ export interface WorkflowContext<Input = unknown> {
    * one. `ms` is a whole number, 0 or more.
    */
   sleep(name: string, ms: number): Promise<void>;
+  /**
+   * Waits for a signal with this name to be sent to the run, with
+   * WorkflowEngine.sendSignal, and returns its payload as `{ payload }`. No
+   * worker is held meanwhile. A signal sent before the function asked is kept,
+   * and returned at once.
+   *
+   * Every wait has a time limit, `timeoutMs`, counted from when the function
+   * first asks. If no signal has come by then, the wait gives up and returns
+   * null. Either way the outcome is saved once and is the same on every
+   * replay.
+   *
+   * The name is the signal's name. It is used once in a run, as a step's is,
+   * and a step, a sleep and a wait can't share one.
+   */
+  waitForSignal<Payload = unknown>(
+    name: string,
+    options: WaitOptions,
+  ): Promise<{ payload: Payload } | null>;
+}
+
+/** The settings a wait for a signal is given. */
+export interface WaitOptions {
+  /** How long to wait before giving up. A whole, positive number. Required, so every wait ends. */
+  timeoutMs: number;
 }
 
 /**
@@ -79,13 +103,19 @@ export type WorkflowFunction<Input = unknown, Output = unknown> = (
  * function asked for that hasn't finished.
  *
  * For a sleep: `sleeping` until its time has passed, and `slept` from then on.
+ *
+ * For a wait: `waiting` until its signal comes or its time runs out, then
+ * `received` with the signal's payload, or `timed_out`.
  */
 export type SavedStep =
   | { status: "succeeded"; output: unknown }
   | { status: "failed"; reason: FailureReason; error: string }
   | { status: "open" }
   | { status: "sleeping" }
-  | { status: "slept" };
+  | { status: "slept" }
+  | { status: "waiting" }
+  | { status: "received"; payload: unknown }
+  | { status: "timed_out" };
 
 /** A step a function asked for, with the settings it gave. */
 export interface AskedStep {
@@ -101,28 +131,38 @@ export interface AskedSleep {
   ms: number;
 }
 
+/** A wait for a signal a function asked for, and its time limit. */
+export interface AskedWait {
+  kind: "wait";
+  name: string;
+  timeoutMs: number;
+}
+
+/** Something a function asked for. */
+export type Asked = AskedStep | AskedSleep | AskedWait;
+
 /**
  * What a workflow function did when run against what is saved.
  *
  * - `completed`: it returned.
  * - `failed`: it threw, or it broke one of the rules that replaying depends on.
  *   `step` is set when what it threw was a step's failure.
- * - `parked`: it is waiting for steps that haven't finished or sleeps that
- *   aren't over. `requested` are the ones nothing is saved about yet, in the
- *   order it asked; `waitingOn` are the names of everything unfinished it
- *   asked for, those included.
+ * - `parked`: it is waiting for steps that haven't finished, sleeps that
+ *   aren't over or signals that haven't come. `requested` are the ones nothing
+ *   is saved about yet, in the order it asked; `waitingOn` are the names of
+ *   everything unfinished it asked for, those included.
  */
 export type Decision =
   | { kind: "completed"; output: unknown }
   | { kind: "failed"; reason: FailureReason; error: string; step?: string }
-  | { kind: "parked"; requested: (AskedStep | AskedSleep)[]; waitingOn: string[] };
+  | { kind: "parked"; requested: Asked[]; waitingOn: string[] };
 
 /** What a replay needs: the function, and the run it is being replayed for. */
 export interface ReplayRequest<Input = unknown> {
   run: WorkflowFunction<Input>;
   runId: string;
   input: Input;
-  /** Everything the run has saved, by the name of the step or sleep. */
+  /** Everything the run has saved, by the name of the step, sleep or wait. */
   steps: Record<string, SavedStep>;
 }
 
@@ -183,7 +223,7 @@ export type AdvanceRun = (run: {
   workflow: string;
   runId: string;
   input: unknown;
-  /** Everything the run has saved, by the name of the step or sleep. */
+  /** Everything the run has saved, by the name of the step, sleep or wait. */
   steps: Record<string, SavedStep>;
 }) => Promise<Decision>;
 
@@ -261,7 +301,7 @@ export interface ScheduleName {
  * What a run does next is decided by its workflow's code, never by the store.
  * **Advancing** a run means: with the run locked, hand everything it has saved
  * to an AdvanceRun and act on the decision. `parked`: make each step it asked
- * for claimable, and save each sleep it asked for. `completed`: the run succeeds, with that output. `failed`: the
+ * for claimable, and save each sleep and wait it asked for. `completed`: the run succeeds, with that output. `failed`: the
  * run fails, for that reason. A run lasts exactly as long as its code, so when
  * it finishes either way, every step it asked for that hasn't finished is
  * stopped: one that hadn't started is skipped, and one that was running fails
@@ -282,10 +322,18 @@ export interface ScheduleName {
  * advanced before. The advance that comes then finds the sleep over, and it
  * stays over. A sleep that isn't over when its run finishes is skipped.
  *
+ * A signal sent to a run is saved until a wait takes it. A wait takes the
+ * oldest signal of its own name, and a signal is taken once. Each advance
+ * first ends the run's waits, signals before time limits: a wait with a signal
+ * to take becomes `succeeded` with that signal's payload, and one whose time
+ * limit has passed becomes `timed_out`. Neither ever changes again. A run that
+ * is waiting is marked for the moment the wait times out, as for a sleep. A
+ * wait that isn't over when its run finishes is skipped.
+ *
  * A change that leaves work for a worker, a run to advance or a step to claim,
  * saves a `work_ready` message with it, for relayMessages to hand over. A step
  * that will retry can't be claimed until its backoff is over, so its message
- * is held back until then, and so is a sleep's, until the sleep is over. Work
+ * is held back until then, and so is a sleep's or a wait's time limit's. Work
  * that a worker takes as it is made saves none.
  * Cancelling a run while a worker is running one of its steps saves a
  * `run_cancelled` message with it.
@@ -309,8 +357,9 @@ export interface WorkflowStore {
   }): Promise<string>;
   /**
    * Advances a run that is marked for now or earlier and belongs to one of
-   * these workflows, and returns whether there was one. A sleeping run is
-   * marked for later, and is left until then. Only a run of a version in
+   * these workflows, and returns whether there was one. A run that is
+   * sleeping, or waiting for a signal, is marked for later, and is left until
+   * then. Only a run of a version in
    * `workflows` is taken, and two processes never advance the same run at
    * once. If `advance` throws, nothing changes and the run stays marked.
    */
@@ -371,9 +420,10 @@ export interface WorkflowStore {
   }>;
   /**
    * Resumes a run that was cancelled, or failed for a reason in REDRIVABLE_FAILURE_REASONS.
-   * Steps that succeeded keep their outputs, and sleeps that were over stay
-   * over. Every other step and sleep is removed, and is asked for again, as a
-   * new one, when the workflow's code gets back to it. The run is queued again and marked to be advanced. A run in a group
+   * Steps that succeeded keep their outputs, sleeps that were over stay over,
+   * and waits that got their signal keep its payload. Everything else is
+   * removed, a wait that timed out included, and is asked for again, as a new
+   * one, when the workflow's code gets back to it. The run is queued again and marked to be advanced. A run in a group
    * gave up its slot when it failed, so it goes back in line, and waits if the
    * group is full. Returns false, changing nothing, for any other run.
    */
@@ -388,6 +438,14 @@ export interface WorkflowStore {
    * doesn't exist.
    */
   cancelRun(request: { runId: string }): Promise<boolean>;
+  /**
+   * Saves a signal for a run that hasn't finished, and returns whether it did.
+   * If the run is waiting for a signal of this name, it is marked to be
+   * advanced now. Otherwise the signal is kept until the run's code asks for
+   * it. Returns false, saving nothing, for a run that has finished or doesn't
+   * exist.
+   */
+  sendSignal(request: { runId: string; name: string; payload: unknown }): Promise<boolean>;
   /**
    * Saves a schedule of a workflow, named by the workflow's name. With `cron`
    * it repeats, and its first run is at the next tick after now. With `at` it
@@ -577,6 +635,13 @@ export interface WorkflowEngine {
   redriveRun(runId: string): Promise<boolean>;
   /** Stops a run that hasn't finished. See WorkflowStore.cancelRun. */
   cancelRun(runId: string): Promise<boolean>;
+  /**
+   * Sends a signal to a run, for its workflow's `ctx.waitForSignal(name)`.
+   * `payload` is what the wait returns; it is saved as JSON. Returns false,
+   * sending nothing, for a run that has finished or doesn't exist. Throws if
+   * the name is empty. See WorkflowStore.sendSignal.
+   */
+  sendSignal(request: { runId: string; name: string; payload?: unknown }): Promise<boolean>;
   /**
    * Runs a worker until the engine is closed. It does two jobs, one at a time:
    * running the code of runs that are marked for it, and claiming and running

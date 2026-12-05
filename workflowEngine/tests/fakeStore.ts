@@ -71,6 +71,7 @@ export function fakeStore({
     sweepExpiredLeases: async () => 0,
     redriveRun: async () => false,
     cancelRun: async () => false,
+    sendSignal: async () => false,
     createSchedule: async () => {
       calls.scheduleCalls++;
       return true;

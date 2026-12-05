@@ -37,13 +37,13 @@ least one orchestrator is running.
   With `non_retryable` for a `NonRetryableError`, and `workflow_error` for
   anything else.
 - **A workflow that takes a different path than before fails its run, it
-  doesn't quietly do something else.** If the code doesn't ask again for a step
-  or sleep the run has saved, asks for a step where it asked for a sleep
-  before or the other way round, or waits on something that isn't a step or a
-  sleep, the run fails with `nondeterministic`. That happens when the code changed under the run
+  doesn't quietly do something else.** If the code doesn't ask again for a
+  step, sleep or wait the run has saved, asks for one of them under a name it
+  used for another before, or waits on something that isn't a step, a sleep or
+  a signal, the run fails with `nondeterministic`. That happens when the code changed under the run
   without a new `version`, or decides on something that isn't saved.
-- **A step or sleep needs a name, used once in a run, and settings that make
-  sense.** A step and a sleep can't share a name. Otherwise the run fails with
+- **A step, sleep or wait needs a name, used once in a run, and settings that
+  make sense.** No two of them can share a name. Otherwise the run fails with
   `workflow_error`.
 - **A step is found by running the workflow up to it.** A worker that claims a
   step runs the workflow's code, with the results saved when it claimed, until
@@ -239,6 +239,39 @@ once.
 - **A sleep can be any whole number of milliseconds, 0 or more.** Anything
   else fails the run with `workflow_error`.
 
+## Signals
+
+- **A workflow can wait for a signal, and no worker is held while it does.**
+  `ctx.waitForSignal(name, { timeoutMs })` saves the wait. Nothing runs it and nothing can
+  claim it. `engine.sendSignal({ runId, name, payload })` sends the signal.
+- **A signal sent to a run that hasn't finished is saved,** whether or not the
+  run is waiting for it yet. One sent before the workflow asks is handed over
+  when it asks.
+- **A signal sent to a run that has finished, or doesn't exist, is refused.**
+  `sendSignal` returns false and saves nothing.
+- **A signal is handed to one wait, once.** A wait takes the oldest saved
+  signal of its own name, and the wait returns `{ payload }`, with the payload
+  the signal was sent with, or null if it was sent with none.
+- **A signal a run is waiting for makes it advance now.** The run is marked
+  and a `work_ready` message is saved, in the transaction that saves the
+  signal.
+- **Every wait has a time limit, and gives up when it passes.** `timeoutMs`
+  is required. It is counted from when the workflow first asks, by the
+  database's clock, and a wait that reaches it returns null. The run is marked
+  for that moment, with a message held back until then, as for a sleep.
+- **A wait ends once, and stays as it ended.** Received or timed out, it is
+  the same on every replay. A signal that comes after a wait timed out is not
+  handed to that wait; it stays saved.
+- **A signal beats a time limit that passed at the same advance.** If both
+  have happened by the time the run is advanced, the wait takes the signal.
+- **A wait that isn't over when its run finishes or is cancelled is
+  `skipped`.**
+- **A redriven run keeps the waits that got their signal,** with their
+  payloads. One that timed out is asked for again, with its full time limit,
+  and takes a signal that was saved in the meantime.
+- **`timeoutMs` is a whole, positive number of milliseconds.** Anything else,
+  or none, fails the run with `workflow_error`.
+
 ## Messages
 
 - **Work for a worker and its message are saved together.** Whenever a change
@@ -254,7 +287,8 @@ once.
   result that is refused.
 - **A retry's message waits with it.** It is saved with the failure, and is due
   at the moment the step can be claimed again. A sleep's message waits the
-  same way, until the sleep is over.
+  same way, until the sleep is over, and so does the message for a wait's time
+  limit.
 - **The orchestrator relays every saved message, at least once.** Every
   `relayIntervalMs` it hands the due messages to the message broker and
   deletes them, in one transaction. If publishing fails, they stay saved and
@@ -293,14 +327,24 @@ once.
   the run's events.
 - **A run that never finishes keeps its group's slot.** The runs waiting behind
   it wait for as long as it takes. Every step has a time limit, but a run as a
-  whole has none. A sleeping run keeps its slot while it sleeps.
+  whole has none. A run that is sleeping, or waiting for a signal, keeps its slot meanwhile.
 - **A sleep can't be cut short or made longer.** Its time is fixed when the
   workflow asks for it. Cancelling the run is the only way to end it early.
 - **A sleep ends a little after its time, never exactly on it:** up to
   `relayIntervalMs` later while an orchestrator is running, and up to 30
   seconds later, on a worker's own look, while none is.
-- **A sleep can't be used as a time limit on a step.** That would take
-  `Promise.race`, which isn't supported.
+- **A sleep can't be used as a time limit on a step or a wait.** That would
+  take `Promise.race`, which isn't supported: whichever ended later can change
+  the path a replay takes. A wait has its own `timeoutMs`.
+- **A run waits for a given signal name once.** A wait's name is the signal's
+  name, and a name is used once in a run. To wait for the same kind of signal
+  again, put a counter in the name and send the signal under that name.
+- **A signal no wait takes stays saved, unread.** Nothing reports a signal
+  whose name no wait of the run ever asks for.
+- **A wait can't be told to wait for ever.** A workflow that means that gives
+  a very long `timeoutMs`.
+- **A wait's time limit ends a little late,** as a sleep does, and a signal is
+  handed over up to `relayIntervalMs` after it is sent.
 - **A new database has no schedules.** They live only in the database, so
   something has to create them.
 - **Schedule times are UTC and to the minute,** and a run starts up to
