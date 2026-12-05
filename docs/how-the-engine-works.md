@@ -52,7 +52,8 @@ defineWorkflow({
 
 - `ctx.input`: what the run was started with, such as `{ forceOutcome: "clear" }`;
 - `ctx.step(name, fn, options)`: asks for a step, and waits for its result;
-- `ctx.sleep(name, ms)`: waits for an amount of time, without holding a worker (section 19).
+- `ctx.sleep(name, ms)`: waits for an amount of time, without holding a worker (section 19);
+- `ctx.waitForSignal(name)`: waits for something outside to send the run a signal (section 20).
 
 Whatever a step's function returns becomes the step's **output**, and `ctx.step` hands it back, which is how `validate-account` knows the amount from `receive-payment`. If the step's function throws, the step is **tried again** (section 11), and if it fails for good, `ctx.step` throws too. Whatever `run` returns is the **run's output**.
 
@@ -93,22 +94,23 @@ The engine gives the function one turn of the event loop, then looks at what hap
 
 Replay never runs a step. It only finds out what the function wants next. The stuck function is simply thrown away, and a fresh one is started next time.
 
-**The rule this puts on your code.** The function must take the same path every time it is given the same saved results. So it may only `await` what `ctx` gives it, and anything that can differ between two runs (the clock, a random number, a request) belongs inside a step, where the result is saved. The engine checks what it can: if the function doesn't ask again for a step or sleep the run already has, or is waiting on something that isn't a step or a sleep, the run fails with the reason `nondeterministic`.
+**The rule this puts on your code.** The function must take the same path every time it is given the same saved results. So it may only `await` what `ctx` gives it, and anything that can differ between two runs (the clock, a random number, a request) belongs inside a step, where the result is saved. The engine checks what it can: if the function doesn't ask again for a step, sleep or wait the run already has, or is waiting on something that isn't a step, a sleep or a signal, the run fails with the reason `nondeterministic`.
 
 ---
 
 ## 4. The tables
 
-The schema (`workflowEngine/src/stores/postgres/schema.sql`) has six tables:
+The schema (`workflowEngine/src/stores/postgres/schema.sql`) has seven tables:
 
-| Table           | Holds                                                                                                                     |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `workflows`     | One row per version of a workflow: its name and `version`                                                                 |
-| `schedules`     | One row per schedule: a workflow to start by the clock (section 14)                                                       |
-| `workflow_runs` | One row each time someone starts a workflow                                                                               |
-| `step_runs`     | One row per step a run has asked for: **this is the to-do list workers pick from**. Sleeps are rows here too (section 19) |
-| `events`        | A diary of everything that happened, never edited                                                                         |
-| `outbox`        | Messages waiting to be sent to workers, such as "there is work" (section 18)                                              |
+| Table           | Holds                                                                                                                                    |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `workflows`     | One row per version of a workflow: its name and `version`                                                                                |
+| `schedules`     | One row per schedule: a workflow to start by the clock (section 14)                                                                      |
+| `workflow_runs` | One row each time someone starts a workflow                                                                                              |
+| `step_runs`     | One row per step a run has asked for: **this is the to-do list workers pick from**. Sleeps and waits are rows here too (sections 19, 20) |
+| `signals`       | Signals sent to a run that its function hasn't taken (section 20)                                                                        |
+| `events`        | A diary of everything that happened, never edited                                                                                        |
+| `outbox`        | Messages waiting to be sent to workers, such as "there is work" (section 18)                                                             |
 
 A workflow's steps aren't saved anywhere ahead of time, because they aren't known ahead of time: they are whatever the function asks for. A `step_runs` row appears at the moment a run asks for that step.
 
@@ -668,7 +670,51 @@ outbox:         work_ready, held back until the 4th at 12:00
 
 ---
 
-## 20. The store interface: why Postgres is swappable
+## 20. Signals: waiting for something outside
+
+A sleep waits for the clock. Sometimes a workflow waits for a person or another system instead: a manager's approval, a payment provider's callback. `ctx.waitForSignal` does that:
+
+```ts
+await ctx.step("request-approval", () => emailManager(...));
+const approval = await ctx.waitForSignal("approved", { timeoutMs: 3 * 24 * 60 * 60 * 1000 });
+if (approval === null) return ctx.step("escalate", () => tellDirector(...));
+await ctx.step("pay", () => pay({ approvedBy: approval.payload.by }));
+```
+
+Whatever hears the answer, usually your API, sends it to the run:
+
+```ts
+await engine.sendSignal({ runId, name: "approved", payload: { by: "ada" } });
+```
+
+**A wait is saved the way a sleep is.** It is a row in `step_runs`, of the kind `wait`, with the status **`waiting`**. Nobody claims it and no worker is held. With a `timeoutMs` it also has the moment it gives up, and the run's mark and a held message are set to that moment, exactly as for a sleep. With none, the run isn't marked at all: nothing will happen to it until a signal comes.
+
+**Sending a signal saves it, and nothing more.** `sendSignal` writes a row in the `signals` table. If the run is waiting for a signal of that name, it also marks the run to be advanced now and saves a `work_ready` message, so a worker picks the run up:
+
+```
+signals:        [run A, "approved", { by: "ada" }]
+step_runs:      approved: WAITING      kind: wait
+workflow_runs:  [run A: running, marked for now]
+```
+
+**Advancing hands it over.** Before it replays the function, an advance ends the run's waits, in this order:
+
+1. A wait with a signal of its name saved **takes the oldest one**. The signal's row is deleted, its payload becomes the wait's output, and the wait is `succeeded`.
+2. A wait still waiting whose time limit has passed becomes **`timed_out`**.
+
+Then the function is replayed. `ctx.waitForSignal` hands back `{ payload }` for a wait that got its signal and `null` for one that timed out, and the function carries on.
+
+**A signal can arrive early.** The sender can't see how far a run has got. If `approved` is sent while `request-approval` is still running, there is no wait yet. The signal is saved all the same, and marks nothing. When the function reaches the wait, the advance saves it as `waiting`, sees a signal of its name already there, and marks the run to be advanced once more, which hands the signal over.
+
+**One outcome, for good.** A wait ends once, as received or as timed out, and that is what every later replay sees. This is why the time limit is part of the wait and not a sleep raced against it: with two separate things, a signal that came after the sleep ended would make a later replay take the other path. A signal that comes after a wait timed out is not handed to it. It stays saved.
+
+**When the run ends first.** A wait that isn't over when its run finishes or is cancelled becomes `skipped`. A signal sent to a run that has finished is refused: `sendSignal` returns `false` and saves nothing. Resuming a run (section 11) keeps the waits that got their signal, with their payloads, and asks again for one that timed out, which then takes a signal that came in the meantime.
+
+**The rules.** A wait's name is the signal's name, and like any name it is used once in a run, so a run waits for a given signal once. In a loop, put the counter in the name, and send the signal under that name. A step, a sleep and a wait can't share a name. `timeoutMs` is a whole, positive number of milliseconds.
+
+---
+
+## 21. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -679,6 +725,7 @@ interface WorkflowStore {
   completeStep(...)   failStep(...)
   extendLease(...)    sweepExpiredLeases()
   redriveRun(...)     cancelRun(...)
+  sendSignal(...)
   createSchedule(...) updateSchedule(...)
   deleteSchedule(...) setSchedulePaused(...)
   fireDueSchedules(...)
@@ -687,7 +734,7 @@ interface WorkflowStore {
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same seventeen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same eighteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
@@ -695,12 +742,12 @@ The message broker is swappable the same way. It is a `MessageBroker`, with thre
 
 ---
 
-## 21. The whole picture
+## 22. The whole picture
 
 ```
- Dashboard ──HTTP──▶ API ──startRun──▶ ┌───────────────── Postgres ─────────────────┐
-    ▲                 │                │ workflow_runs  step_runs  events  outbox   │
-    └─────reads───────┘                └────────────────────────────────────────────┘
+ Dashboard ──HTTP──▶ API ──startRun──▶ ┌────────────────── Postgres ───────────────────┐
+    ▲                 │                │ workflow_runs step_runs signals events outbox │
+    └─────reads───────┘                └───────────────────────────────────────────────┘
                                           ▲   advance / claim / heartbeat / complete / fail
                                ┌──────────┼──────────┬─────────────┐
                            worker-1   worker-2   worker-3    orchestrator

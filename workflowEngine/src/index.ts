@@ -9,7 +9,10 @@ export {
 } from "./workflowEngine.constants.ts";
 export type {
   AdvanceRun,
+  Asked,
+  AskedSleep,
   AskedStep,
+  AskedWait,
   Claim,
   ClaimOrder,
   Decision,
@@ -26,6 +29,7 @@ export type {
   StepFunction,
   StepOptions,
   StepRunContext,
+  WaitOptions,
   WorkflowConcurrency,
   WorkflowContext,
   WorkflowDefinition,
