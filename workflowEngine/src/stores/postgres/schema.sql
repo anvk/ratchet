@@ -5,6 +5,7 @@
 --   workflows                         what can be run
 --   schedules                         what is started by the clock
 --   workflow_runs, step_runs, events  what has been run, and what happened
+--   signals                           what was sent to a run and not yet taken
 --   outbox                            messages for workers
 
 CREATE TYPE workflow_run_status AS ENUM (
@@ -21,12 +22,15 @@ CREATE TYPE step_run_status AS ENUM (
   'succeeded',
   'failed',
   'skipped',   -- asked for, but its run finished before it was started
-  'sleeping'   -- a sleep whose time hasn't passed
+  'sleeping',  -- a sleep whose time hasn't passed
+  'waiting',   -- a wait whose signal hasn't come
+  'timed_out'  -- a wait whose time ran out before its signal came
 );
 
--- What a row of step_runs is: a step, which a worker runs, or a sleep, which
--- nobody runs and which is over when its time has passed.
-CREATE TYPE step_kind AS ENUM ('step', 'sleep');
+-- What a row of step_runs is: a step, which a worker runs; a sleep, which
+-- nobody runs and which is over when its time has passed; or a wait, which
+-- nobody runs and which is over when a signal of its name comes.
+CREATE TYPE step_kind AS ENUM ('step', 'sleep', 'wait');
 
 -- Why a step, and so its run, failed. Statuses say what can happen next, and
 -- every failure is final; this says why, which tells you what to do about it.
@@ -94,8 +98,9 @@ CREATE TABLE workflow_runs (
   finished_at timestamptz,
   -- Set when the workflow's code should be run again, from this moment on. Now,
   -- when something has happened that it should see: the run was created or
-  -- redriven (and, in a group, given a slot), or a step failed for good with no
-  -- worker at hand. Later, for a run that is sleeping: when its first sleep is
+  -- redriven (and, in a group, given a slot), a step failed for good with no
+  -- worker at hand, or a signal came that it is waiting for. Later, for a run
+  -- that is sleeping or waiting with a time limit: when the first of those is
   -- over. A worker with the run's version runs the code and sets it again.
   advance_at  timestamptz,
   -- What the workflow's code returned. Null until the run succeeds.
@@ -140,16 +145,17 @@ CREATE INDEX workflow_runs_schedule_open_idx ON workflow_runs (schedule_id, crea
 CREATE INDEX workflow_runs_advance_idx ON workflow_runs (advance_at)
   WHERE advance_at IS NOT NULL;
 
--- One row per step or sleep a run's code has asked for, created when it asks.
--- A sleep is `sleeping` and then `succeeded`, or `skipped` if its run finished
--- first. It is never claimed, so the columns about attempts, workers and
--- leases stay empty for it.
+-- One row per step, sleep or wait a run's code has asked for, created when it
+-- asks. A sleep is `sleeping` and then `succeeded`. A wait is `waiting` and
+-- then `succeeded`, with its signal's payload as its output, or `timed_out`.
+-- Either is `skipped` if its run finished first. Neither is ever claimed, so
+-- the columns about attempts, workers and leases stay empty for them.
 CREATE TABLE step_runs (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   run_id      uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
   name        text NOT NULL,
   kind        step_kind NOT NULL DEFAULT 'step',
-  -- The order in which the workflow asked for its steps and sleeps.
+  -- The order in which the workflow asked for its steps, sleeps and waits.
   position    int  NOT NULL,
   status      step_run_status NOT NULL DEFAULT 'ready',
   -- The settings the workflow gave where it asked for the step. Null means the
@@ -164,8 +170,9 @@ CREATE TABLE step_runs (
   worker_id   text,
   output      jsonb,
   error       text,
-  -- When a ready step can be claimed. For a sleep: when it is over.
-  ready_at    timestamptz NOT NULL DEFAULT now(),
+  -- When a ready step can be claimed. For a sleep: when it is over. For a
+  -- wait: when it times out, or null for one with no time limit.
+  ready_at    timestamptz DEFAULT now(),
   started_at  timestamptz,
   finished_at timestamptz,
   -- While running: the worker owns the step until then, unless it extends the
@@ -176,6 +183,9 @@ CREATE TABLE step_runs (
   CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
   CHECK (status <> 'sleeping' OR kind = 'sleep'),
   CHECK (kind <> 'sleep' OR status IN ('sleeping', 'succeeded', 'skipped')),
+  CHECK (status NOT IN ('waiting', 'timed_out') OR kind = 'wait'),
+  CHECK (kind <> 'wait' OR status IN ('waiting', 'succeeded', 'timed_out', 'skipped')),
+  CHECK (ready_at IS NOT NULL OR kind = 'wait'),
   UNIQUE (run_id, name),
   UNIQUE (run_id, position)
 );
@@ -185,6 +195,20 @@ CREATE TABLE step_runs (
 CREATE INDEX step_runs_claim_idx ON step_runs (ready_at, id) WHERE status = 'ready';
 -- Lets the orchestrator find expired leases without scanning finished steps.
 CREATE INDEX step_runs_lease_idx ON step_runs (lease_expires_at) WHERE status = 'running';
+
+-- One row per signal sent to a run that no wait has taken. A wait takes the
+-- oldest signal of its own name: the row is deleted and its payload becomes
+-- the wait's output. So a signal sent before its wait is asked for is kept
+-- here until then.
+CREATE TABLE signals (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  run_id     uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  name       text NOT NULL,
+  payload    jsonb NOT NULL DEFAULT 'null',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX signals_run_idx ON signals (run_id, name, id);
 
 -- Append-only history, written in the same transaction as each state change.
 CREATE TABLE events (

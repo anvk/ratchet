@@ -28,6 +28,8 @@ export const STEP_STATUS_LABELS: Record<StepDisplayStatus, string> = {
   failed: "Failed",
   skipped: "Skipped",
   sleeping: "Sleeping",
+  waiting: "Waiting",
+  timed_out: "Timed out",
 };
 
 /** Why a step or run failed, shown next to its Failed badge. */
@@ -59,4 +61,6 @@ export const STEP_STATUS_TONES: Record<StepDisplayStatus, PillTone> = {
   failed: "red",
   skipped: "grey",
   sleeping: "blue",
+  waiting: "blue",
+  timed_out: "amber",
 };

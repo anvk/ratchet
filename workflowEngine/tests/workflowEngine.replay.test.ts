@@ -249,7 +249,7 @@ test("a step without a name fails the run", async () => {
     assert.deepEqual(await advance(requestFor(async (ctx) => ctx.step(name, mustNotRun))), {
       kind: "failed",
       reason: "workflow_error",
-      error: "A step or sleep needs a name",
+      error: "A step, sleep or wait needs a name",
     });
   }
 });
@@ -349,7 +349,7 @@ test("a function waiting on something that isn't a step fails the run as nondete
   assert.deepEqual(decision, {
     kind: "failed",
     reason: "nondeterministic",
-    error: "The workflow is waiting on something that isn't a step or a sleep",
+    error: "The workflow is waiting on something that isn't a step, a sleep or a signal",
   });
 });
 
@@ -494,7 +494,7 @@ test("a sleep needs a name of its own", async () => {
   assert.deepEqual(await advance(requestFor((ctx) => ctx.sleep("", 100))), {
     kind: "failed",
     reason: "workflow_error",
-    error: "A step or sleep needs a name",
+    error: "A step, sleep or wait needs a name",
   });
   assert.deepEqual(
     await advance(
@@ -519,7 +519,7 @@ test("a function that doesn't ask again for a sleep it asked for fails the run a
 
 test("a step asked for where a sleep is saved, or the other way round, fails the run as nondeterministic", async () => {
   const error =
-    "The workflow asked for a step where it asked for a sleep before, or the other way round: it";
+    "The workflow asked for something under a name it used for another kind of thing before: it";
   for (const saved of [sleeping, slept]) {
     assert.deepEqual(
       await advance(requestFor((ctx) => ctx.step("it", mustNotRun), { it: saved })),
@@ -549,5 +549,131 @@ test("locate finds a step's code behind a sleep that is over, and not behind one
   assert.equal(
     await locate({ request: requestFor(run, { pause: sleeping }), step: "after" }),
     undefined,
+  );
+});
+
+const waiting: SavedStep = { status: "waiting" };
+const received = (payload: unknown): SavedStep => ({ status: "received", payload });
+const timedOut: SavedStep = { status: "timed_out" };
+
+test("a function parks on a wait until its signal is saved, and is handed the payload", async () => {
+  const run: WorkflowFunction = async (ctx) => {
+    const approval = await ctx.waitForSignal<{ by: string }>("approved");
+    return approval?.payload.by;
+  };
+
+  assert.deepEqual(await advance(requestFor(run)), {
+    kind: "parked",
+    requested: [{ kind: "wait", name: "approved", timeoutMs: undefined }],
+    waitingOn: ["approved"],
+  });
+  assert.deepEqual(await advance(requestFor(run, { approved: waiting })), {
+    kind: "parked",
+    requested: [],
+    waitingOn: ["approved"],
+  });
+  assert.deepEqual(await advance(requestFor(run, { approved: received({ by: "ada" }) })), {
+    kind: "completed",
+    output: "ada",
+  });
+});
+
+test("a wait that timed out hands back null, and one that got a null payload doesn't", async () => {
+  const run: WorkflowFunction = async (ctx) => {
+    const signal = await ctx.waitForSignal("approved", { timeoutMs: 5000 });
+    return signal === null ? "timed out" : { got: signal.payload };
+  };
+
+  assert.deepEqual(await advance(requestFor(run)), {
+    kind: "parked",
+    requested: [{ kind: "wait", name: "approved", timeoutMs: 5000 }],
+    waitingOn: ["approved"],
+  });
+  assert.deepEqual(await advance(requestFor(run, { approved: timedOut })), {
+    kind: "completed",
+    output: "timed out",
+  });
+  assert.deepEqual(await advance(requestFor(run, { approved: received(null) })), {
+    kind: "completed",
+    output: { got: null },
+  });
+});
+
+test("a wait needs a whole, positive timeoutMs if it has one", async () => {
+  for (const timeoutMs of [0, -1, 1.5, Number.NaN, "100" as unknown as number]) {
+    assert.deepEqual(
+      await advance(requestFor((ctx) => ctx.waitForSignal("approved", { timeoutMs }))),
+      {
+        kind: "failed",
+        reason: "workflow_error",
+        error: "Wait approved needs a whole, positive timeoutMs",
+      },
+      `timeoutMs ${timeoutMs}`,
+    );
+  }
+});
+
+test("a wait needs a name of its own", async () => {
+  assert.deepEqual(await advance(requestFor((ctx) => ctx.waitForSignal(""))), {
+    kind: "failed",
+    reason: "workflow_error",
+    error: "A step, sleep or wait needs a name",
+  });
+  assert.deepEqual(
+    await advance(
+      requestFor(async (ctx) => {
+        await Promise.all([ctx.waitForSignal("same"), ctx.waitForSignal("same")]);
+      }),
+    ),
+    { kind: "failed", reason: "workflow_error", error: "A name was used more than once: same" },
+  );
+});
+
+test("a wait asked for where a step or sleep is saved, or the other way round, fails the run as nondeterministic", async () => {
+  const error =
+    "The workflow asked for something under a name it used for another kind of thing before: it";
+  const expected = { kind: "failed", reason: "nondeterministic", error };
+  for (const saved of [open, succeeded(1), failed(), sleeping, slept]) {
+    assert.deepEqual(
+      await advance(requestFor((ctx) => ctx.waitForSignal("it"), { it: saved })),
+      expected,
+    );
+  }
+  for (const saved of [waiting, received(1), timedOut]) {
+    assert.deepEqual(
+      await advance(requestFor((ctx) => ctx.step("it", mustNotRun), { it: saved })),
+      expected,
+    );
+    assert.deepEqual(
+      await advance(requestFor((ctx) => ctx.sleep("it", 100), { it: saved })),
+      expected,
+    );
+  }
+});
+
+test("a function that takes a different path once a wait is over fails the run as nondeterministic", async () => {
+  // Racing a wait against a sleep: whichever is saved as over first decides
+  // the path, and the other being over later changes it.
+  const run: WorkflowFunction = async (ctx) => {
+    const winner = await Promise.race([
+      ctx.waitForSignal("approved").then(() => "approved"),
+      ctx.sleep("deadline", 100).then(() => "late"),
+    ]);
+    if (winner === "late") await ctx.step("escalate", mustNotRun);
+    return winner;
+  };
+
+  assert.deepEqual(await advance(requestFor(run, { approved: waiting, deadline: slept })), {
+    kind: "parked",
+    requested: [{ kind: "step", name: "escalate", options: {} }],
+    waitingOn: ["approved", "escalate"],
+  });
+  assert.deepEqual(
+    await advance(requestFor(run, { approved: received(1), deadline: slept, escalate: open })),
+    {
+      kind: "failed",
+      reason: "nondeterministic",
+      error: "The workflow didn't ask again for what it asked for before: escalate",
+    },
   );
 });

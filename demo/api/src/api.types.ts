@@ -182,8 +182,11 @@ export interface Step {
   error: string | null;
   /** Why the step failed. Null unless failed. */
   failure_reason: FailureReason | null;
-  /** When the step can be claimed. In the future while it waits to retry. */
-  ready_at: string;
+  /**
+   * When the step can be claimed. In the future while it waits to retry. For
+   * a sleep: when it is over. For a wait: when it times out, or null.
+   */
+  ready_at: string | null;
   started_at: string | null;
   finished_at: string | null;
 }
