@@ -6,7 +6,8 @@ import type { PillTone } from "../components/Pill";
  * run given its group's slot), amber for a step that will run again (a retry,
  * or a lease lost by a silent worker), and grey for waiting, for steps that
  * were skipped, for a run that was cancelled and for a schedule's tick that
- * started nothing. Unknown types show grey.
+ * started nothing. A sleep or wait starting is blue, one ending is green, and
+ * a wait that timed out is amber. Unknown types show grey.
  */
 export const EVENT_TONES: Record<string, PillTone> = {
   run_queued: "grey",
@@ -25,4 +26,12 @@ export const EVENT_TONES: Record<string, PillTone> = {
   step_skipped: "grey",
   step_lease_expired: "amber",
   step_retry_scheduled: "amber",
+  sleep_started: "blue",
+  sleep_finished: "green",
+  sleep_skipped: "grey",
+  wait_started: "blue",
+  wait_finished: "green",
+  wait_timed_out: "amber",
+  wait_skipped: "grey",
+  signal_received: "blue",
 };

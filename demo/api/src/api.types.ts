@@ -4,7 +4,12 @@
 //
 // Safe to import in a browser: this file only imports types.
 
-import type { FailureReason, StepRunStatus, WorkflowRunStatus } from "@ratchet/engine/constants";
+import type {
+  FailureReason,
+  StepKind,
+  StepRunStatus,
+  WorkflowRunStatus,
+} from "@ratchet/engine/constants";
 
 /** `400`, `404` and other errors. `issues` lists what was wrong with a malformed request. */
 export interface ErrorResponse {
@@ -165,9 +170,14 @@ export interface SchedulesResponse {
   schedules: ScheduleInfo[];
 }
 
-/** A step of a run, with the title and description from the app's labels, or a title made from its name. */
+/**
+ * A step, sleep or wait of a run, with the title and description from the
+ * app's labels, or a title made from its name.
+ */
 export interface Step {
   name: string;
+  /** A step, which a worker runs; a sleep; or a wait for a signal of this name. */
+  kind: StepKind;
   title: string;
   /** Null if the app's labels have none for this step. */
   description: string | null;
@@ -222,12 +232,21 @@ export interface RunDetail {
  */
 
 /**
+ * `POST /runs/:id/signals` with `{ name, payload? }` sends a signal to a run,
+ * for its workflow's wait of that name, and returns `{ id }`. `400` for an
+ * empty name, `404` if the run doesn't exist, `409` if it has finished.
+ */
+
+/**
  * One entry in a run's history. `type` is one of `run_queued`, `run_waiting`,
  * `run_admitted`, `run_started`, `run_succeeded`, `run_failed`,
  * `run_redriven`, `run_cancelled`, `step_ready`, `step_claimed`,
  * `step_succeeded`, `step_failed`, `step_skipped`, `step_lease_expired`,
- * `step_retry_scheduled` or `schedule_tick_skipped` (a tick of the run's
- * schedule that started nothing because this run was still going).
+ * `step_retry_scheduled`, `sleep_started`, `sleep_finished`, `sleep_skipped`,
+ * `wait_started`, `wait_finished`, `wait_timed_out`, `wait_skipped`,
+ * `signal_received` (with the signal's name in `detail.signal`) or
+ * `schedule_tick_skipped` (a tick of the run's schedule that started nothing
+ * because this run was still going).
  */
 export interface RunEvent {
   id: string;

@@ -6,6 +6,7 @@ import type { WorkflowEngineSettings } from "./workflowEngine.types.ts";
 
 export type {
   FailureReason,
+  StepKind,
   StepRunStatus,
   WorkflowRunStatus,
 } from "./stores/postgres/db/schema.gen.ts";

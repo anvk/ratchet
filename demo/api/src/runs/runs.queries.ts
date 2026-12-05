@@ -114,6 +114,7 @@ export async function getRun(id: string) {
     .selectFrom("step_runs as sr")
     .select([
       "sr.name",
+      "sr.kind",
       "sr.position",
       "sr.status",
       "sr.attempt",

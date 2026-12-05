@@ -1,6 +1,7 @@
 import { Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from "@xyflow/react";
 import { STEP_STATUS_LABELS, type StepDisplayStatus } from "../constants/statuses";
 import { stepDepths, stepDisplayStatus, unreachedLabel, type DiagramStep } from "../utils/steps";
+import { Until } from "./Until";
 
 const ICONS: Record<StepDisplayStatus, string> = {
   ready: "○",
@@ -56,6 +57,18 @@ function StepCard({ data: { card, selected, runFinished } }: NodeProps<StepNode>
         {step?.worker_id ? ` · ${step.worker_id}` : ""}
         {/* A step runs again after a retryable error or a lost lease. */}
         {step && step.attempt > 1 ? ` · attempt ${step.attempt}` : ""}
+        {step?.status === "sleeping" && (
+          <>
+            {" · over "}
+            <Until at={step.ready_at} />
+          </>
+        )}
+        {step?.status === "waiting" && (
+          <>
+            {" · gives up "}
+            <Until at={step.ready_at} />
+          </>
+        )}
       </div>
       <Handle type="source" position={Position.Right} isConnectable={false} />
     </div>
