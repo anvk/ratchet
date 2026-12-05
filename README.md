@@ -43,11 +43,11 @@ running; none of it is needed to use the engine.
 
 **Demo only**
 
-| Path              | What's there                                                                                                    |
-| ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| `demo/workflows/` | Fake payment and greeting workflows, and the processes that run them (`api.ts`, `worker.ts`, `orchestrator.ts`) |
-| `demo/api/`       | HTTP API for the dashboard. Reads the engine's tables directly and makes every change through the engine        |
-| `demo/client/`    | The dashboard: runs list, live step diagram and event log, driven only by the HTTP API                          |
+| Path              | What's there                                                                                                             |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `demo/workflows/` | Fake payment, greeting and expense workflows, and the processes that run them (`api.ts`, `worker.ts`, `orchestrator.ts`) |
+| `demo/api/`       | HTTP API for the dashboard. Reads the engine's tables directly and makes every change through the engine                 |
+| `demo/client/`    | The dashboard: runs list, live step diagram and event log, driven only by the HTTP API                                   |
 
 ## Use the engine
 

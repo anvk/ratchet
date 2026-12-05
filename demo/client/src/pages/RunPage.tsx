@@ -3,10 +3,11 @@ import { Link, useParams } from "react-router-dom";
 import { canCancel, canRedrive } from "@ratchet/engine/utils";
 import { useCancelRun } from "../hooks/mutations/useCancelRun";
 import { useRedriveRun } from "../hooks/mutations/useRedriveRun";
+import { useSendSignal } from "../hooks/mutations/useSendSignal";
 import { useRun } from "../hooks/queries/useRun";
 import { useRunEvents } from "../hooks/queries/useRunEvents";
 import { isRunFinished } from "../utils/runs";
-import type { Step } from "@ratchet/api/types";
+import type { RunEvent, Step } from "@ratchet/api/types";
 import { FAILURE_REASON_LABELS } from "../constants/statuses";
 import { diagramSteps, stepDisplayStatus, unreachedLabel, type DiagramStep } from "../utils/steps";
 import { FlowDiagram } from "../components/FlowDiagram";
@@ -17,9 +18,20 @@ import { StatusBadge } from "../components/StatusBadge";
 import { StepStatusBadge } from "../components/StepStatusBadge";
 import { ErrorMessage } from "../components/ErrorMessage";
 import { Panel } from "../components/Panel";
+import { Until } from "../components/Until";
 import { URLS } from "../urls";
 
-function StepDetail({ step }: { step: Step }) {
+/** The signal's name, for an event about a signal: it is about no step. */
+function signalName(event: RunEvent) {
+  const { detail } = event;
+  if (event.type !== "signal_received" || typeof detail !== "object" || detail === null) {
+    return null;
+  }
+  return "signal" in detail && typeof detail.signal === "string" ? detail.signal : null;
+}
+
+function StepDetail({ step, runId }: { step: Step; runId: string }) {
+  const sendSignal = useSendSignal({ id: runId });
   return (
     <Panel>
       <h2 className="mb-3 font-semibold">{step.title}</h2>
@@ -35,14 +47,37 @@ function StepDetail({ step }: { step: Step }) {
             <dd>{FAILURE_REASON_LABELS[step.failure_reason]}</dd>
           </>
         )}
-        <dt>Attempt</dt>
-        <dd>{step.attempt || "–"}</dd>
-        <dt>Worker</dt>
-        <dd className="font-mono text-[13px]">{step.worker_id ?? "–"}</dd>
-        <dt>Duration</dt>
-        <dd className="font-mono text-[13px]">
-          <Elapsed start={step.started_at} end={step.finished_at} />
-        </dd>
+        {/* Nobody runs a sleep or a wait, so it has no attempts, worker or running time. */}
+        {step.kind === "step" && (
+          <>
+            <dt>Attempt</dt>
+            <dd>{step.attempt || "–"}</dd>
+            <dt>Worker</dt>
+            <dd className="font-mono text-[13px]">{step.worker_id ?? "–"}</dd>
+            <dt>Duration</dt>
+            <dd className="font-mono text-[13px]">
+              <Elapsed start={step.started_at} end={step.finished_at} />
+            </dd>
+          </>
+        )}
+        {step.status === "sleeping" && (
+          <>
+            <dt>Over</dt>
+            <dd>
+              <Until at={step.ready_at} />
+            </dd>
+          </>
+        )}
+        {step.status === "waiting" && (
+          <>
+            <dt>Signal</dt>
+            <dd className="font-mono text-[13px]">{step.name}</dd>
+            <dt>Gives up</dt>
+            <dd>
+              <Until at={step.ready_at} />
+            </dd>
+          </>
+        )}
         {step.error && (
           <>
             {/* While retrying, the error is the last attempt's, not the step's result. */}
@@ -51,6 +86,20 @@ function StepDetail({ step }: { step: Step }) {
           </>
         )}
       </dl>
+      {step.status === "waiting" && (
+        <Button
+          variant="primary"
+          className="mt-3"
+          disabled={sendSignal.isPending}
+          onClick={() => sendSignal.mutate({ name: step.name, payload: { from: "dashboard" } })}
+          title="Sends the signal this wait is for. The run carries on with its payload."
+        >
+          Send signal
+        </Button>
+      )}
+      {sendSignal.error && (
+        <ErrorMessage>Could not send the signal: {sendSignal.error.message}</ErrorMessage>
+      )}
       {step.output != null && (
         <pre className="mt-3 overflow-x-auto rounded-md bg-grey-soft p-2.5 font-mono text-xs/normal">
           {JSON.stringify(step.output, null, 2)}
@@ -180,7 +229,7 @@ export function RunPage() {
 
       <div className="mt-4 grid grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-4 max-[720px]:grid-cols-1">
         {selected?.step ? (
-          <StepDetail step={selected.step} />
+          <StepDetail key={selected.name} step={selected.step} runId={run.id} />
         ) : selected ? (
           <UnreachedStepDetail card={selected} runFinished={finished} />
         ) : (
@@ -198,7 +247,9 @@ export function RunPage() {
                 </time>
                 <EventPill type={event.type} />
                 <span className="text-muted">
-                  {[event.step_name, event.worker_id].filter(Boolean).join(" · ")}
+                  {[event.step_name ?? signalName(event), event.worker_id]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </span>
               </li>
             ))}
