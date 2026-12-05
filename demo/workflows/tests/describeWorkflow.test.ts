@@ -40,7 +40,7 @@ test("the definition keeps the name, the version and the workflow's code", async
   });
   assert.deepEqual(decision, {
     kind: "parked",
-    requested: [{ name: "second-step", options: {} }],
+    requested: [{ kind: "step", name: "second-step", options: {} }],
     waitingOn: ["second-step"],
   });
 });

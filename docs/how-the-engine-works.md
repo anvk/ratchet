@@ -51,7 +51,8 @@ defineWorkflow({
 `run` is ordinary code. It gets a `ctx` (the "context"):
 
 - `ctx.input`: what the run was started with, such as `{ forceOutcome: "clear" }`;
-- `ctx.step(name, fn, options)`: asks for a step, and waits for its result.
+- `ctx.step(name, fn, options)`: asks for a step, and waits for its result;
+- `ctx.sleep(name, ms)`: waits for an amount of time, without holding a worker (section 19).
 
 Whatever a step's function returns becomes the step's **output**, and `ctx.step` hands it back, which is how `validate-account` knows the amount from `receive-payment`. If the step's function throws, the step is **tried again** (section 11), and if it fails for good, `ctx.step` throws too. Whatever `run` returns is the **run's output**.
 
@@ -92,7 +93,7 @@ The engine gives the function one turn of the event loop, then looks at what hap
 
 Replay never runs a step. It only finds out what the function wants next. The stuck function is simply thrown away, and a fresh one is started next time.
 
-**The rule this puts on your code.** The function must take the same path every time it is given the same saved results. So it may only `await` what `ctx` gives it, and anything that can differ between two runs (the clock, a random number, a request) belongs inside a step, where the result is saved. The engine checks what it can: if the function doesn't ask again for a step the run already has, or is waiting on something that isn't a step, the run fails with the reason `nondeterministic`.
+**The rule this puts on your code.** The function must take the same path every time it is given the same saved results. So it may only `await` what `ctx` gives it, and anything that can differ between two runs (the clock, a random number, a request) belongs inside a step, where the result is saved. The engine checks what it can: if the function doesn't ask again for a step or sleep the run already has, or is waiting on something that isn't a step or a sleep, the run fails with the reason `nondeterministic`.
 
 ---
 
@@ -100,14 +101,14 @@ Replay never runs a step. It only finds out what the function wants next. The st
 
 The schema (`workflowEngine/src/stores/postgres/schema.sql`) has six tables:
 
-| Table           | Holds                                                                              |
-| --------------- | ---------------------------------------------------------------------------------- |
-| `workflows`     | One row per version of a workflow: its name and `version`                          |
-| `schedules`     | One row per schedule: a workflow to start by the clock (section 14)                |
-| `workflow_runs` | One row each time someone starts a workflow                                        |
-| `step_runs`     | One row per step a run has asked for: **this is the to-do list workers pick from** |
-| `events`        | A diary of everything that happened, never edited                                  |
-| `outbox`        | Messages waiting to be sent to workers, such as "there is work" (section 18)       |
+| Table           | Holds                                                                                                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `workflows`     | One row per version of a workflow: its name and `version`                                                                 |
+| `schedules`     | One row per schedule: a workflow to start by the clock (section 14)                                                       |
+| `workflow_runs` | One row each time someone starts a workflow                                                                               |
+| `step_runs`     | One row per step a run has asked for: **this is the to-do list workers pick from**. Sleeps are rows here too (section 19) |
+| `events`        | A diary of everything that happened, never edited                                                                         |
+| `outbox`        | Messages waiting to be sent to workers, such as "there is work" (section 18)                                              |
 
 A workflow's steps aren't saved anywhere ahead of time, because they aren't known ahead of time: they are whatever the function asks for. A `step_runs` row appears at the moment a run asks for that step.
 
@@ -632,7 +633,42 @@ Because the work and the message are saved together, there is never one without 
 
 ---
 
-## 19. The store interface: why Postgres is swappable
+## 19. Sleeps: waiting without a worker
+
+Sometimes a workflow has to wait: three days before a reminder, an hour before checking again. `ctx.sleep` does that:
+
+```ts
+await ctx.step("send-invoice", () => sendInvoice(...));
+await ctx.sleep("wait-for-payment", 3 * 24 * 60 * 60 * 1000);
+await ctx.step("send-reminder", () => sendReminder(...));
+```
+
+A step that waited three days would hold a worker for three days, and start again from zero if that worker restarted. A sleep holds nobody. It is three things saved in the database, in the one transaction where the function asks for it:
+
+```
+step_runs:      send-invoice: SUCCEEDED
+                wait-for-payment: SLEEPING   kind: sleep, over on the 4th at 12:00
+workflow_runs:  [run A: running, marked for the 4th at 12:00]
+outbox:         work_ready, held back until the 4th at 12:00
+```
+
+- **A row in `step_runs`**, of the kind `sleep`, with the status **`sleeping`** and the moment it is over. Workers claim rows that are `ready`, so nobody ever claims it.
+- **The run's mark, set to that moment.** A mark normally means "run this function now" (section 6). For a sleeping run it means "run it from then on", and workers pass over the run until then.
+- **A message held back until that moment**, the way a retry's message waits for its backoff (section 18).
+
+**Nobody watches the clock.** When the moment comes, the relay sends the held message like any other. A worker wakes, finds a run whose mark is now due, and advances it. Advancing first turns every sleep whose time has passed into `succeeded`, and then replays the function, which finds its sleep over and carries on to `send-reminder`. If the message is lost, a worker's own look every 30 seconds finds the run instead.
+
+**A sleep is over for good.** On every later replay the function goes straight past it, the same as a step whose result is saved. And it is counted from when the function first asked, by the database's clock: running the function again doesn't start it again.
+
+**Steps beside a sleep.** A sleep can be asked for together with steps, in a `Promise.all`. The steps run meanwhile. Each one that finishes advances the run, which leaves the sleep sleeping and puts the run's mark back on the moment the sleep is over. With several sleeps, the mark is on whichever ends first.
+
+**When the run ends first.** A sleep that isn't over when its run finishes, or is cancelled (section 13), becomes `skipped`, and the mark is removed, so nothing wakes the run later. Resuming the run (section 11) keeps the sleeps that were over and starts the others again in full.
+
+**The rules.** A sleep has a name, as a step does, and the two can't share one: the name is how a replay recognises it. Its length is a whole number of milliseconds. And a sleep is never shorter than asked, but it ends a little late: about a tenth of a second, the relay's interval.
+
+---
+
+## 20. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -659,7 +695,7 @@ The message broker is swappable the same way. It is a `MessageBroker`, with thre
 
 ---
 
-## 20. The whole picture
+## 21. The whole picture
 
 ```
  Dashboard ──HTTP──▶ API ──startRun──▶ ┌───────────────── Postgres ─────────────────┐

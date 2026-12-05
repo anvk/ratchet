@@ -20,8 +20,13 @@ CREATE TYPE step_run_status AS ENUM (
   'running',
   'succeeded',
   'failed',
-  'skipped'    -- asked for, but its run finished before it was started
+  'skipped',   -- asked for, but its run finished before it was started
+  'sleeping'   -- a sleep whose time hasn't passed
 );
+
+-- What a row of step_runs is: a step, which a worker runs, or a sleep, which
+-- nobody runs and which is over when its time has passed.
+CREATE TYPE step_kind AS ENUM ('step', 'sleep');
 
 -- Why a step, and so its run, failed. Statuses say what can happen next, and
 -- every failure is final; this says why, which tells you what to do about it.
@@ -87,10 +92,11 @@ CREATE TABLE workflow_runs (
   created_at  timestamptz NOT NULL DEFAULT now(),
   started_at  timestamptz,
   finished_at timestamptz,
-  -- Set when something has happened that the workflow's code should see: the
-  -- run was created or redriven (and, in a group, given a slot), or a step
-  -- failed for good with no worker at hand. A worker with the run's version
-  -- runs the code again and clears it.
+  -- Set when the workflow's code should be run again, from this moment on. Now,
+  -- when something has happened that it should see: the run was created or
+  -- redriven (and, in a group, given a slot), or a step failed for good with no
+  -- worker at hand. Later, for a run that is sleeping: when its first sleep is
+  -- over. A worker with the run's version runs the code and sets it again.
   advance_at  timestamptz,
   -- What the workflow's code returned. Null until the run succeeds.
   output      jsonb,
@@ -130,16 +136,20 @@ CREATE INDEX workflow_runs_group_idx ON workflow_runs (concurrency_key, created_
 CREATE INDEX workflow_runs_schedule_open_idx ON workflow_runs (schedule_id, created_at, id)
   WHERE schedule_id IS NOT NULL AND finished_at IS NULL;
 
--- Lets a worker find a run whose code is waiting to be run.
+-- Lets a worker find a run whose code is due to be run.
 CREATE INDEX workflow_runs_advance_idx ON workflow_runs (advance_at)
   WHERE advance_at IS NOT NULL;
 
--- One row per step a run's code has asked for, created when it asks.
+-- One row per step or sleep a run's code has asked for, created when it asks.
+-- A sleep is `sleeping` and then `succeeded`, or `skipped` if its run finished
+-- first. It is never claimed, so the columns about attempts, workers and
+-- leases stay empty for it.
 CREATE TABLE step_runs (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   run_id      uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
   name        text NOT NULL,
-  -- The order in which the workflow asked for its steps.
+  kind        step_kind NOT NULL DEFAULT 'step',
+  -- The order in which the workflow asked for its steps and sleeps.
   position    int  NOT NULL,
   status      step_run_status NOT NULL DEFAULT 'ready',
   -- The settings the workflow gave where it asked for the step. Null means the
@@ -154,6 +164,7 @@ CREATE TABLE step_runs (
   worker_id   text,
   output      jsonb,
   error       text,
+  -- When a ready step can be claimed. For a sleep: when it is over.
   ready_at    timestamptz NOT NULL DEFAULT now(),
   started_at  timestamptz,
   finished_at timestamptz,
@@ -163,6 +174,8 @@ CREATE TABLE step_runs (
   -- Set exactly when the step has failed.
   failure_reason failure_reason,
   CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
+  CHECK (status <> 'sleeping' OR kind = 'sleep'),
+  CHECK (kind <> 'sleep' OR status IN ('sleeping', 'succeeded', 'skipped')),
   UNIQUE (run_id, name),
   UNIQUE (run_id, position)
 );

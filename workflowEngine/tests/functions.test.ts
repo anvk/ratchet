@@ -287,7 +287,7 @@ test("a workflow that stops asking for a step it asked for before fails the run 
   const run = await runRow(runId);
   assert.equal(run.status, "failed");
   assert.equal(run.failure_reason, "nondeterministic");
-  assert.match(run.error ?? "", /didn't ask again for steps it asked for before: first-name/);
+  assert.match(run.error ?? "", /didn't ask again for what it asked for before: first-name/);
   assert.deepEqual(
     await stepNames(runId),
     ["first-name"],
