@@ -9,6 +9,7 @@ const ICONS: Record<StepDisplayStatus, string> = {
   succeeded: "✓",
   failed: "✕",
   skipped: "–",
+  sleeping: "◷",
 };
 
 const COLORS: Record<StepDisplayStatus, string> = {
@@ -18,6 +19,7 @@ const COLORS: Record<StepDisplayStatus, string> = {
   succeeded: "border-green bg-green-soft text-green",
   failed: "border-red bg-red-soft text-red",
   skipped: "border-grey border-dashed bg-grey-soft text-grey",
+  sleeping: "border-blue bg-blue-soft text-blue",
 };
 
 /** A step in the workflow's outline that the run hasn't asked for. */

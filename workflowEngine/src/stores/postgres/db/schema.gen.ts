@@ -25,7 +25,9 @@ export type JsonPrimitive = boolean | number | string | null;
 
 export type JsonValue = JsonArray | JsonObject | JsonPrimitive;
 
-export type StepRunStatus = "failed" | "ready" | "running" | "skipped" | "succeeded";
+export type StepKind = "sleep" | "step";
+
+export type StepRunStatus = "failed" | "ready" | "running" | "skipped" | "sleeping" | "succeeded";
 
 export type Timestamp = ColumnType<Date, Date | string, Date | string>;
 
@@ -69,6 +71,7 @@ export interface StepRuns {
   failure_reason: FailureReason | null;
   finished_at: Timestamp | null;
   id: Generated<string>;
+  kind: Generated<StepKind>;
   lease_expires_at: Timestamp | null;
   lease_ms: number | null;
   max_attempts: number | null;

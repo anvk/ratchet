@@ -1,6 +1,8 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { NonRetryableError, StepFailedError } from "./workflowEngine.errors.ts";
 import type {
+  AskedSleep,
+  AskedStep,
   Decision,
   ReplayRequest,
   StepFunction,
@@ -14,16 +16,18 @@ import type {
 // function did.
 //
 // A workflow function is run again from the top each time. A step whose result
-// is saved hands that result back at once, without running, so the function
-// moves straight to the first thing it doesn't have yet.
+// is saved hands that result back at once, without running, and a sleep whose
+// time has passed is over at once, so the function moves straight to the first
+// thing it doesn't have yet.
 
-/** A promise that never settles, for a step this replay has no result for. */
+/** A promise that never settles, for a step or sleep this replay has no result for. */
 const never = <T>() => new Promise<T>(() => {});
 
 /**
- * Runs the function as far as it goes on what is saved. Returns every step it
- * asked for, in order, with its settings, any name it used twice or left empty,
- * and how it ended, if it did. `onAsk` is called as each step is asked for, with its code.
+ * Runs the function as far as it goes on what is saved. Returns every step
+ * and sleep it asked for, in order, any name it used twice or left empty, any
+ * name saved as the other kind, and how it ended, if it did. `onAsk` is called
+ * as each step is asked for, with its code.
  */
 async function replay<Input>({
   request,
@@ -33,29 +37,45 @@ async function replay<Input>({
   onAsk?: (asked: { name: string; fn: StepFunction }) => void;
 }) {
   const { run, runId, input, steps } = request;
-  const asked = new Map<string, StepOptions>();
+  const asked = new Map<string, AskedStep | AskedSleep>();
   const usedTwice = new Set<string>();
+  /** Asked for as a step and saved as a sleep, or the other way round. */
+  const otherKind = new Set<string>();
   let unnamed = false;
+
+  /**
+   * Notes a name the function asked for, and returns whether it can be used.
+   * A missing or repeated name is reported once the function has gone as far
+   * as it can, whatever it does with the promise it gets, so catching can't
+   * hide the mistake.
+   */
+  const note = (ask: AskedStep | AskedSleep): boolean => {
+    if (typeof ask.name !== "string" || ask.name.trim() === "") {
+      unnamed = true;
+      return false;
+    }
+    if (asked.has(ask.name)) {
+      usedTwice.add(ask.name);
+      return false;
+    }
+    asked.set(ask.name, ask);
+    return true;
+  };
+  // Own-property check: a step may be named like something every object has.
+  const savedAs = (name: string) => (Object.hasOwn(steps, name) ? steps[name] : undefined);
 
   const ctx: WorkflowContext<Input> = {
     runId,
     input,
     step<Output>(name: string, fn: StepFunction<Output>, options: StepOptions = {}) {
-      // Both mistakes are reported once the function has gone as far as it
-      // can, whatever it does with this promise, so catching can't hide them.
-      if (typeof name !== "string" || name.trim() === "") {
-        unnamed = true;
-        return never<Output>();
-      }
-      if (asked.has(name)) {
-        usedTwice.add(name);
-        return never<Output>();
-      }
-      asked.set(name, options);
+      if (!note({ kind: "step", name, options })) return never<Output>();
       onAsk?.({ name, fn });
 
-      // Own-property check: a step may be named like something every object has.
-      const saved = Object.hasOwn(steps, name) ? steps[name] : undefined;
+      const saved = savedAs(name);
+      if (saved?.status === "sleeping" || saved?.status === "slept") {
+        otherKind.add(name);
+        return never<Output>();
+      }
       if (saved?.status === "succeeded") return Promise.resolve(saved.output as Output);
       if (saved?.status === "failed") {
         const failed = Promise.reject<Output>(
@@ -67,6 +87,14 @@ async function replay<Input>({
         return failed;
       }
       return never<Output>();
+    },
+    sleep(name: string, ms: number) {
+      if (!note({ kind: "sleep", name, ms })) return never<void>();
+
+      const saved = savedAs(name);
+      if (saved?.status === "slept") return Promise.resolve();
+      if (saved && saved.status !== "sleeping") otherKind.add(name);
+      return never<void>();
     },
   };
 
@@ -86,11 +114,19 @@ async function replay<Input>({
   // something that isn't saved.
   await nextTurn();
 
-  return { asked, usedTwice: [...usedTwice], unnamed, outcome };
+  return { asked, usedTwice: [...usedTwice], otherKind: [...otherKind], unnamed, outcome };
 }
 
-/** What is wrong with a step's settings, as messages. Empty if nothing is. */
-function problemsWith({ name, options }: { name: string; options: StepOptions }): string[] {
+/** What is wrong with what a step or sleep was asked for with, as messages. Empty if nothing is. */
+function problemsWith(ask: AskedStep | AskedSleep): string[] {
+  const { name } = ask;
+  if (ask.kind === "sleep") {
+    // Safe: a number this size is still a date Postgres can hold.
+    return Number.isSafeInteger(ask.ms) && ask.ms >= 0
+      ? []
+      : [`Sleep ${name} needs a whole ms of 0 or more`];
+  }
+  const { options } = ask;
   const problems: string[] = [];
   const wholeAndAtLeast = (value: number | undefined, least: number) =>
     value === undefined || (Number.isInteger(value) && value >= least);
@@ -107,36 +143,49 @@ function problemsWith({ name, options }: { name: string; options: StepOptions })
 
 /**
  * Runs a workflow function against what its run has saved and says what it
- * did: finished, failed, or which steps it is waiting for. Runs no step.
+ * did: finished, failed, or which steps and sleeps it is waiting for. Runs no
+ * step.
  *
- * It also checks the function against the two rules replaying depends on, and
+ * It also checks the function against the rules replaying depends on, and
  * fails the run with `nondeterministic` when one is broken:
  *
- * - Every step the run has saved must be asked for again. One that isn't means
- *   the function took a different path this time: its code changed under the
- *   run, or it decided on something that isn't saved.
+ * - Every step and sleep the run has saved must be asked for again, as what it
+ *   was. One that isn't means the function took a different path this time:
+ *   its code changed under the run, or it decided on something that isn't
+ *   saved.
  * - The function may only wait on `ctx`. One that is waiting while everything
  *   it asked for is saved is waiting on something a replay can't see.
  *
- * A step with no name, a name used twice, or settings that make no sense is
- * the function's own mistake, and fails the run with `workflow_error`.
+ * A step or sleep with no name, a name used twice, or settings that make no
+ * sense is the function's own mistake, and fails the run with
+ * `workflow_error`.
  */
 export async function advance<Input>(request: ReplayRequest<Input>): Promise<Decision> {
-  const { asked, usedTwice, unnamed, outcome } = await replay({ request });
+  const { asked, usedTwice, otherKind, unnamed, outcome } = await replay({ request });
   const { steps } = request;
 
-  if (unnamed) return { kind: "failed", reason: "workflow_error", error: "A step needs a name" };
+  if (unnamed) {
+    return { kind: "failed", reason: "workflow_error", error: "A step or sleep needs a name" };
+  }
   if (usedTwice.length > 0) {
     return {
       kind: "failed",
       reason: "workflow_error",
-      error: `A step name was used more than once: ${usedTwice.join(", ")}`,
+      error: `A name was used more than once: ${usedTwice.join(", ")}`,
     };
   }
 
-  const invalid = [...asked].flatMap(([name, options]) => problemsWith({ name, options }));
+  const invalid = [...asked.values()].flatMap(problemsWith);
   if (invalid.length > 0) {
     return { kind: "failed", reason: "workflow_error", error: invalid.join("; ") };
+  }
+
+  if (otherKind.length > 0) {
+    return {
+      kind: "failed",
+      reason: "nondeterministic",
+      error: `The workflow asked for a step where it asked for a sleep before, or the other way round: ${otherKind.join(", ")}`,
+    };
   }
 
   const notAskedAgain = Object.keys(steps).filter((name) => !asked.has(name));
@@ -144,7 +193,7 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
     return {
       kind: "failed",
       reason: "nondeterministic",
-      error: `The workflow didn't ask again for steps it asked for before: ${notAskedAgain.join(", ")}`,
+      error: `The workflow didn't ask again for what it asked for before: ${notAskedAgain.join(", ")}`,
     };
   }
 
@@ -164,20 +213,23 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
   }
 
   const unfinished = [...asked.keys()].filter(
-    (name) => !Object.hasOwn(steps, name) || steps[name].status === "open",
+    (name) =>
+      !Object.hasOwn(steps, name) ||
+      steps[name].status === "open" ||
+      steps[name].status === "sleeping",
   );
   if (unfinished.length === 0) {
     return {
       kind: "failed",
       reason: "nondeterministic",
-      error: "The workflow is waiting on something that isn't a step",
+      error: "The workflow is waiting on something that isn't a step or a sleep",
     };
   }
   return {
     kind: "parked",
     requested: unfinished
       .filter((name) => !Object.hasOwn(steps, name))
-      .map((name) => ({ name, options: asked.get(name)! })),
+      .map((name) => asked.get(name)!),
     waitingOn: unfinished,
   };
 }

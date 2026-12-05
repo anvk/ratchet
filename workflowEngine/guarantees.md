@@ -38,11 +38,13 @@ least one orchestrator is running.
   anything else.
 - **A workflow that takes a different path than before fails its run, it
   doesn't quietly do something else.** If the code doesn't ask again for a step
-  the run has saved, or waits on something that isn't a step, the run fails
-  with `nondeterministic`. That happens when the code changed under the run
+  or sleep the run has saved, asks for a step where it asked for a sleep
+  before or the other way round, or waits on something that isn't a step or a
+  sleep, the run fails with `nondeterministic`. That happens when the code changed under the run
   without a new `version`, or decides on something that isn't saved.
-- **A step needs a name, used once in a run, and settings that make sense.**
-  Otherwise the run fails with `workflow_error`.
+- **A step or sleep needs a name, used once in a run, and settings that make
+  sense.** A step and a sleep can't share a name. Otherwise the run fails with
+  `workflow_error`.
 - **A step is found by running the workflow up to it.** A worker that claims a
   step runs the workflow's code, with the results saved when it claimed, until
   the code asks for that step, and runs the function given there. If the code
@@ -212,6 +214,31 @@ once.
   never fires, both or neither of `cron` and `at`, an empty name, or a change
   from one kind of schedule to the other.
 
+## Sleeps
+
+- **A workflow can wait for an amount of time, and no worker is held while it
+  does.** `ctx.sleep(name, ms)` saves the sleep with the moment it is over.
+  Nothing runs it and nothing can claim it.
+- **A sleep is counted from when the workflow first asks for it,** by the
+  database's clock. Running the code again doesn't start it again.
+- **A sleeping run isn't advanced before its time.** It is marked for the
+  moment its sleep is over, or the first of them if it has several, and
+  workers pass over it until then.
+- **A sleep is never shorter than asked.** It is over at the first advance of
+  its run after its time has passed, and from then on it is over on every
+  replay.
+- **A sleep's message is saved with it,** and held back until the moment the
+  sleep is over, so a waiting worker is told then.
+- **Steps asked for beside a sleep run meanwhile.** A step that finishes
+  advances the run as usual, which leaves the sleep as it is and the run still
+  marked for when the sleep is over.
+- **A sleep that isn't over when its run finishes or is cancelled is
+  `skipped`,** and the run is never woken for it.
+- **A redriven run keeps the sleeps that were over.** One that wasn't is asked
+  for again and sleeps its full time from then.
+- **A sleep can be any whole number of milliseconds, 0 or more.** Anything
+  else fails the run with `workflow_error`.
+
 ## Messages
 
 - **Work for a worker and its message are saved together.** Whenever a change
@@ -226,7 +253,8 @@ once.
   is cancelled without freeing a slot another run is waiting for, a late
   result that is refused.
 - **A retry's message waits with it.** It is saved with the failure, and is due
-  at the moment the step can be claimed again.
+  at the moment the step can be claimed again. A sleep's message waits the
+  same way, until the sleep is over.
 - **The orchestrator relays every saved message, at least once.** Every
   `relayIntervalMs` it hands the due messages to the message broker and
   deletes them, in one transaction. If publishing fails, they stay saved and
@@ -265,7 +293,14 @@ once.
   the run's events.
 - **A run that never finishes keeps its group's slot.** The runs waiting behind
   it wait for as long as it takes. Every step has a time limit, but a run as a
-  whole has none.
+  whole has none. A sleeping run keeps its slot while it sleeps.
+- **A sleep can't be cut short or made longer.** Its time is fixed when the
+  workflow asks for it. Cancelling the run is the only way to end it early.
+- **A sleep ends a little after its time, never exactly on it:** up to
+  `relayIntervalMs` later while an orchestrator is running, and up to 30
+  seconds later, on a worker's own look, while none is.
+- **A sleep can't be used as a time limit on a step.** That would take
+  `Promise.race`, which isn't supported.
 - **A new database has no schedules.** They live only in the database, so
   something has to create them.
 - **Schedule times are UTC and to the minute,** and a run starts up to

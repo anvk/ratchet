@@ -50,6 +50,16 @@ export interface WorkflowContext<Input = unknown> {
    * between, as in `Promise.all`, are all asked for together.
    */
   step<Output>(name: string, fn: StepFunction<Output>, options?: StepOptions): Promise<Output>;
+  /**
+   * Waits for `ms` milliseconds, counted from when the function first asks.
+   * No worker is held meanwhile: the function waits here until it is run
+   * again after the time has passed, and from then on the sleep is over on
+   * every replay.
+   *
+   * A sleep has a name, as a step does, and a step and a sleep can't share
+   * one. `ms` is a whole number, 0 or more.
+   */
+  sleep(name: string, ms: number): Promise<void>;
 }
 
 /**
@@ -63,18 +73,32 @@ export type WorkflowFunction<Input = unknown, Output = unknown> = (
 ) => Promise<Output> | Output;
 
 /**
- * What a run has saved about one step: its output, why it failed for good, or
- * `open` for a step the function asked for that hasn't finished.
+ * What a run has saved under one name.
+ *
+ * For a step: its output, why it failed for good, or `open` for a step the
+ * function asked for that hasn't finished.
+ *
+ * For a sleep: `sleeping` until its time has passed, and `slept` from then on.
  */
 export type SavedStep =
   | { status: "succeeded"; output: unknown }
   | { status: "failed"; reason: FailureReason; error: string }
-  | { status: "open" };
+  | { status: "open" }
+  | { status: "sleeping" }
+  | { status: "slept" };
 
 /** A step a function asked for, with the settings it gave. */
 export interface AskedStep {
+  kind: "step";
   name: string;
   options: StepOptions;
+}
+
+/** A sleep a function asked for, and for how long. */
+export interface AskedSleep {
+  kind: "sleep";
+  name: string;
+  ms: number;
 }
 
 /**
@@ -83,21 +107,22 @@ export interface AskedStep {
  * - `completed`: it returned.
  * - `failed`: it threw, or it broke one of the rules that replaying depends on.
  *   `step` is set when what it threw was a step's failure.
- * - `parked`: it is waiting for steps that haven't finished. `requested` are
- *   the ones nothing is saved about yet, in the order it asked; `waitingOn` are
- *   all the unfinished steps it asked for, those included.
+ * - `parked`: it is waiting for steps that haven't finished or sleeps that
+ *   aren't over. `requested` are the ones nothing is saved about yet, in the
+ *   order it asked; `waitingOn` are the names of everything unfinished it
+ *   asked for, those included.
  */
 export type Decision =
   | { kind: "completed"; output: unknown }
   | { kind: "failed"; reason: FailureReason; error: string; step?: string }
-  | { kind: "parked"; requested: AskedStep[]; waitingOn: string[] };
+  | { kind: "parked"; requested: (AskedStep | AskedSleep)[]; waitingOn: string[] };
 
 /** What a replay needs: the function, and the run it is being replayed for. */
 export interface ReplayRequest<Input = unknown> {
   run: WorkflowFunction<Input>;
   runId: string;
   input: Input;
-  /** Everything the run has saved, by step name. */
+  /** Everything the run has saved, by the name of the step or sleep. */
   steps: Record<string, SavedStep>;
 }
 
@@ -158,7 +183,7 @@ export type AdvanceRun = (run: {
   workflow: string;
   runId: string;
   input: unknown;
-  /** Everything the run has saved, by step name. */
+  /** Everything the run has saved, by the name of the step or sleep. */
   steps: Record<string, SavedStep>;
 }) => Promise<Decision>;
 
@@ -236,7 +261,7 @@ export interface ScheduleName {
  * What a run does next is decided by its workflow's code, never by the store.
  * **Advancing** a run means: with the run locked, hand everything it has saved
  * to an AdvanceRun and act on the decision. `parked`: make each step it asked
- * for claimable. `completed`: the run succeeds, with that output. `failed`: the
+ * for claimable, and save each sleep it asked for. `completed`: the run succeeds, with that output. `failed`: the
  * run fails, for that reason. A run lasts exactly as long as its code, so when
  * it finishes either way, every step it asked for that hasn't finished is
  * stopped: one that hadn't started is skipped, and one that was running fails
@@ -251,10 +276,17 @@ export interface ScheduleName {
  * the group's oldest waiting run, which is marked. A group never has more runs
  * holding a slot than its limit, however many start or finish at once.
  *
+ * A sleep is saved with the moment it is over, counted from when the run's
+ * code first asked for it. Nothing runs it. A run that is waiting for a sleep
+ * is marked for that moment, the first of them if it has several, and isn't
+ * advanced before. The advance that comes then finds the sleep over, and it
+ * stays over. A sleep that isn't over when its run finishes is skipped.
+ *
  * A change that leaves work for a worker, a run to advance or a step to claim,
  * saves a `work_ready` message with it, for relayMessages to hand over. A step
  * that will retry can't be claimed until its backoff is over, so its message
- * is held back until then. Work that a worker takes as it is made saves none.
+ * is held back until then, and so is a sleep's, until the sleep is over. Work
+ * that a worker takes as it is made saves none.
  * Cancelling a run while a worker is running one of its steps saves a
  * `run_cancelled` message with it.
  */
@@ -276,8 +308,9 @@ export interface WorkflowStore {
     concurrency?: RunConcurrency;
   }): Promise<string>;
   /**
-   * Advances a run that is marked for it and belongs to one of these
-   * workflows, and returns whether there was one. Only a run of a version in
+   * Advances a run that is marked for now or earlier and belongs to one of
+   * these workflows, and returns whether there was one. A sleeping run is
+   * marked for later, and is left until then. Only a run of a version in
    * `workflows` is taken, and two processes never advance the same run at
    * once. If `advance` throws, nothing changes and the run stays marked.
    */
@@ -338,9 +371,9 @@ export interface WorkflowStore {
   }>;
   /**
    * Resumes a run that was cancelled, or failed for a reason in REDRIVABLE_FAILURE_REASONS.
-   * Steps that succeeded keep their outputs. Every other step is removed, and
-   * is asked for again, as a new step, when the workflow's code gets back to
-   * it. The run is queued again and marked to be advanced. A run in a group
+   * Steps that succeeded keep their outputs, and sleeps that were over stay
+   * over. Every other step and sleep is removed, and is asked for again, as a
+   * new one, when the workflow's code gets back to it. The run is queued again and marked to be advanced. A run in a group
    * gave up its slot when it failed, so it goes back in line, and waits if the
    * group is full. Returns false, changing nothing, for any other run.
    */
