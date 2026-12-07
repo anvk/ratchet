@@ -345,8 +345,6 @@ once.
   a very long `timeoutMs`.
 - **A wait's time limit ends a little late,** as a sleep does, and a signal is
   handed over up to `relayIntervalMs` after it is sent.
-- **A new database has no schedules.** They live only in the database, so
-  something has to create them.
 - **Schedule times are UTC and to the minute,** and a run starts up to
   `sweepIntervalMs` after its minute. A one-time schedule's `at` is used as
   given.
