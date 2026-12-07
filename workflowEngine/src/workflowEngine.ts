@@ -233,6 +233,7 @@ export function createWorkflowEngine({
       }
     },
     redriveRun: (runId) => store.redriveRun({ runId }),
+    getRun: (runId) => store.getRun({ runId }),
     cancelRun: (runId) => store.cancelRun({ runId }),
     async sendSignal({ runId, name, payload }) {
       // A wait always has a name, so a signal without one could never be taken.

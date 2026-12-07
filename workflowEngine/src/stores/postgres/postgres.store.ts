@@ -11,6 +11,7 @@ import type {
   EngineMessage,
   EventFields,
   FinalFailure,
+  Run,
   RunConcurrency,
   SavedStep,
   ScheduledRun,
@@ -172,6 +173,58 @@ async function markOrWait({ trx, runId, key }: { trx: Tx; runId: string; key: st
     .where("id", "=", runId)
     .executeTakeFirstOrThrow();
   if (run.admitted_at === null) await emit({ trx, runId, type: "run_waiting" });
+}
+
+/**
+ * Reads a run and its steps, or returns null if there is no such run. Both
+ * queries run in one REPEATABLE READ transaction, so they see the database as
+ * it was at one moment: the steps always belong to the status read with them.
+ * It takes no locks.
+ */
+async function getRun({ runId }: { runId: string }): Promise<Run | null> {
+  return db
+    .transaction()
+    .setIsolationLevel("repeatable read")
+    .execute(async (trx) => {
+      const run = await trx
+        .selectFrom("workflow_runs as r")
+        .innerJoin("workflows as w", "w.id", "r.workflow_id")
+        .select([
+          "r.id",
+          "w.name as workflow",
+          "r.workflow_version as version",
+          "r.status",
+          "r.input",
+          "r.output",
+          "r.error",
+          "r.failure_reason as failureReason",
+          "r.created_at as createdAt",
+          "r.started_at as startedAt",
+          "r.finished_at as finishedAt",
+        ])
+        .where("r.id", "=", runId)
+        .executeTakeFirst();
+      if (!run) return null;
+
+      const steps = await trx
+        .selectFrom("step_runs")
+        .select([
+          "name",
+          "kind",
+          "status",
+          "attempt",
+          "output",
+          "error",
+          "failure_reason as failureReason",
+          "started_at as startedAt",
+          "finished_at as finishedAt",
+          "ready_at as readyAt",
+        ])
+        .where("run_id", "=", runId)
+        .orderBy("position")
+        .execute();
+      return { ...run, steps };
+    });
 }
 
 /**
@@ -1635,6 +1688,7 @@ async function relayMessages({
 
 export function createPostgresStore(): WorkflowStore {
   return {
+    getRun,
     startRun,
     advanceRun,
     claimStep,

@@ -134,6 +134,8 @@ outbox:         work_ready
 
 There are no steps yet. Nobody has run the function, so nobody knows what its first step is. The process that starts runs never runs your workflow's code; that's a worker's job.
 
+`startRun` returns the run's id. With it, **`engine.getRun(runId)`** reads the run back at any time: its status, input, output and failure, and the steps, sleeps and waits it has asked for so far, in order. It only reads. The two queries behind it run in one transaction that sees the database as it was at a single moment, so the steps always match the status read with them.
+
 One kind of run isn't marked straight away: a run that has to wait its turn behind others (section 12).
 
 ---
@@ -770,10 +772,10 @@ The engine never writes SQL itself. It only talks to a `WorkflowStore` interface
 
 ```ts
 interface WorkflowStore {
-  startRun(...)       advanceRun(...)
-  claimStep(...)      completeStep(...)
-  failStep(...)       extendLease(...)
-  sweepExpiredLeases()
+  startRun(...)       getRun(...)
+  advanceRun(...)     claimStep(...)
+  completeStep(...)   failStep(...)
+  extendLease(...)    sweepExpiredLeases()
   deleteFinishedRuns(...)
   redriveRun(...)     cancelRun(...)
   sendSignal(...)
@@ -785,7 +787,7 @@ interface WorkflowStore {
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same eighteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same nineteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
