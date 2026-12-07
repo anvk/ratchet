@@ -14,7 +14,7 @@ import type {
 import { assertCronFires } from "./workflowEngine.cron.ts";
 import { InvalidScheduleError, UnknownWorkflowError } from "./workflowEngine.errors.ts";
 import { advance } from "./workflowEngine.replay.ts";
-import { assertUnique } from "./workflowEngine.utils.ts";
+import { assertUnique, errorMessage } from "./workflowEngine.utils.ts";
 import { runOrchestrator } from "./workflowEngine.orchestrator.ts";
 import { runWorker } from "./workflowEngine.worker.ts";
 
@@ -156,9 +156,7 @@ export function createWorkflowEngine({
       concurrencyFor({ definition: registry.get(workflow)!, input });
     } catch (err) {
       throw new InvalidScheduleError(
-        `Workflow ${workflow}'s concurrency key threw for schedule ${name}'s input: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
+        `Workflow ${workflow}'s concurrency key threw for schedule ${name}'s input: ${errorMessage(err)}`,
       );
     }
   }
@@ -222,16 +220,12 @@ export function createWorkflowEngine({
     registry,
     settings,
     schedules,
-    startRun({ workflow, input, idempotencyKey }) {
+    async startRun({ workflow, input, idempotencyKey }) {
       const definition = registry.get(workflow);
-      if (!definition) return Promise.reject(new UnknownWorkflowError(workflow));
-      try {
-        const concurrency = concurrencyFor({ definition, input });
-        return store.startRun({ definition, input, idempotencyKey, concurrency });
-      } catch (err) {
-        // The workflow's key function threw. No run is created.
-        return Promise.reject(err);
-      }
+      if (!definition) throw new UnknownWorkflowError(workflow);
+      // If the workflow's key function throws here, no run is created.
+      const concurrency = concurrencyFor({ definition, input });
+      return store.startRun({ definition, input, idempotencyKey, concurrency });
     },
     redriveRun: (runId) => store.redriveRun({ runId }),
     getRun: (runId) => store.getRun({ runId }),

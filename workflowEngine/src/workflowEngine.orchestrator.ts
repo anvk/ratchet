@@ -7,7 +7,7 @@ import type {
   WorkflowEngineSettings,
   WorkflowStore,
 } from "./workflowEngine.types.ts";
-import { stepDefaults } from "./workflowEngine.utils.ts";
+import { errorMessage, stepDefaults } from "./workflowEngine.utils.ts";
 
 /**
  * Does the jobs no worker can, until stopSignal fires.
@@ -62,56 +62,65 @@ export async function runOrchestrator({
     console.log(`[orchestrator] deleting runs ${retentionMs}ms after they finish`);
   }
 
+  /** Hands saved messages to the broker every relayIntervalMs, backing off after a failure. */
   async function relay() {
     while (!stopSignal.aborted) {
       try {
         await store.relayMessages({ publish: (message) => messageBroker.publish(message) });
         await wait(relayIntervalMs);
       } catch (err) {
-        console.error("[orchestrator] relay failed:", err instanceof Error ? err.message : err);
+        console.error("[orchestrator] relay failed:", errorMessage(err));
         await wait(errorBackoffMs);
       }
     }
   }
   const relaying = relay();
 
+  /**
+   * Does one of a round's jobs. One that fails is reported and left for the
+   * next round, so it never keeps the jobs after it from being done.
+   */
+  async function attempt(name: string, job: () => Promise<void>) {
+    try {
+      await job();
+    } catch (err) {
+      console.error(`[orchestrator] ${name} failed:`, errorMessage(err));
+    }
+  }
+
+  async function sweepLeases() {
+    const swept = await store.sweepExpiredLeases({ defaults: stepDefaults(settings) });
+    if (swept > 0) console.log(`[orchestrator] swept ${swept} step(s) with expired leases`);
+  }
+
+  async function fireSchedules() {
+    const started = await store.fireDueSchedules({
+      workflows,
+      scheduledRunFor: (schedule) => {
+        try {
+          return scheduledRunFor(schedule);
+        } catch (err) {
+          // The store saves the error on the schedule and goes on to the next one.
+          console.error(
+            `[orchestrator] schedule ${schedule.workflow}/${schedule.name} failed:`,
+            errorMessage(err),
+          );
+          throw err;
+        }
+      },
+    });
+    if (started > 0) console.log(`[orchestrator] started ${started} scheduled run(s)`);
+  }
+
+  async function deleteOldRuns(retentionMs: number) {
+    const deleted = await store.deleteFinishedRuns({ workflows, retentionMs });
+    if (deleted > 0) console.log(`[orchestrator] deleted ${deleted} finished run(s)`);
+  }
+
   while (!stopSignal.aborted) {
-    try {
-      const swept = await store.sweepExpiredLeases({ defaults: stepDefaults(settings) });
-      if (swept > 0) {
-        console.log(`[orchestrator] swept ${swept} step(s) with expired leases`);
-      }
-    } catch (err) {
-      console.error("[orchestrator] sweep failed:", err instanceof Error ? err.message : err);
-    }
-    try {
-      const started = await store.fireDueSchedules({
-        workflows,
-        scheduledRunFor: (schedule) => {
-          try {
-            return scheduledRunFor(schedule);
-          } catch (err) {
-            // The store saves the error on the schedule and goes on to the next one.
-            console.error(
-              `[orchestrator] schedule ${schedule.workflow}/${schedule.name} failed:`,
-              err instanceof Error ? err.message : err,
-            );
-            throw err;
-          }
-        },
-      });
-      if (started > 0) console.log(`[orchestrator] started ${started} scheduled run(s)`);
-    } catch (err) {
-      console.error("[orchestrator] schedules failed:", err instanceof Error ? err.message : err);
-    }
-    if (retentionMs !== undefined) {
-      try {
-        const deleted = await store.deleteFinishedRuns({ workflows, retentionMs });
-        if (deleted > 0) console.log(`[orchestrator] deleted ${deleted} finished run(s)`);
-      } catch (err) {
-        console.error("[orchestrator] retention failed:", err instanceof Error ? err.message : err);
-      }
-    }
+    await attempt("sweep", sweepLeases);
+    await attempt("schedules", fireSchedules);
+    if (retentionMs !== undefined) await attempt("retention", () => deleteOldRuns(retentionMs));
     await wait(sweepIntervalMs);
   }
   await relaying;

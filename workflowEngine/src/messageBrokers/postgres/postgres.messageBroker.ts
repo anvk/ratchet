@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import pg from "pg";
 import type { EngineMessage, MessageBroker } from "../../workflowEngine.types.ts";
+import { errorMessage } from "../../workflowEngine.utils.ts";
 
 /** The one channel every message travels on, as JSON. */
 const CHANNEL = "ratchet_messages";
@@ -35,14 +36,16 @@ export function createPostgresMessageBroker(): MessageBroker {
   // Without a listener, the idle connection dropping would crash the process.
   publisher.on("error", (err) => console.error("[message broker] publisher error:", err.message));
 
-  const listeners = new Set<(message: EngineMessage) => void>();
-  let listener: pg.Client | undefined;
-  let listening: Promise<void> | undefined;
+  const subscribers = new Set<(message: EngineMessage) => void>();
+  /** The connection that is listening, once it is. Undefined while it is being opened or reopened. */
+  let listenConnection: pg.Client | undefined;
+  /** The first attempt to listen, which every subscribe waits for. */
+  let firstListen: Promise<void> | undefined;
   let closed = false;
 
   /** Hands a message to every subscriber. */
   function deliver(message: EngineMessage) {
-    for (const subscriber of listeners) subscriber(message);
+    for (const subscriber of subscribers) subscriber(message);
   }
 
   /** Opens the listening connection and starts passing its notifications on. */
@@ -54,8 +57,8 @@ export function createPostgresMessageBroker(): MessageBroker {
     // A lost connection reports an error, an end, or both. Only the first one
     // for the connection in use starts a reconnect.
     const lost = (reason: string) => {
-      if (closed || listener !== client) return;
-      listener = undefined;
+      if (closed || listenConnection !== client) return;
+      listenConnection = undefined;
       console.error(`[message broker] stopped listening (${reason}); connecting again`);
       void reconnect();
     };
@@ -72,7 +75,7 @@ export function createPostgresMessageBroker(): MessageBroker {
       await client.end();
       return;
     }
-    listener = client;
+    listenConnection = client;
   }
 
   /** Keeps trying to listen again until it works or the broker is closed. */
@@ -87,10 +90,7 @@ export function createPostgresMessageBroker(): MessageBroker {
         deliver({ type: "work_ready" });
         return;
       } catch (err) {
-        console.error(
-          "[message broker] could not listen:",
-          err instanceof Error ? err.message : err,
-        );
+        console.error("[message broker] could not listen:", errorMessage(err));
       }
     }
   }
@@ -100,20 +100,20 @@ export function createPostgresMessageBroker(): MessageBroker {
       await publisher.query("SELECT pg_notify($1, $2)", [CHANNEL, JSON.stringify(message)]);
     },
     async subscribe(subscriber) {
-      listeners.add(subscriber);
-      listening ??= listen();
+      subscribers.add(subscriber);
+      firstListen ??= listen();
       try {
-        await listening;
+        await firstListen;
       } catch (err) {
         // So a later subscribe tries again instead of repeating this failure.
-        listening = undefined;
-        listeners.delete(subscriber);
+        firstListen = undefined;
+        subscribers.delete(subscriber);
         throw err;
       }
     },
     async close() {
       closed = true;
-      await listener?.end();
+      await listenConnection?.end();
       await publisher.end();
     },
   };

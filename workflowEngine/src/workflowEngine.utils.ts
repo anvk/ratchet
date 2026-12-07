@@ -9,6 +9,11 @@ import {
 } from "./workflowEngine.constants.ts";
 import type { StepDefaults } from "./workflowEngine.types.ts";
 
+/** What went wrong, in words, for anything that was thrown: an Error's message, or the value as text. */
+export function errorMessage(thrown: unknown): string {
+  return thrown instanceof Error ? thrown.message : String(thrown);
+}
+
 /** Throws if a name appears more than once. `what` labels the error message. */
 export function assertUnique(names: string[], what: string) {
   const duplicate = names.find((name, i) => names.indexOf(name) !== i);
