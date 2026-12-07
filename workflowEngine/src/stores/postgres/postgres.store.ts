@@ -1337,7 +1337,8 @@ async function updateSchedule({
         ? { cron, next_fire_at: nextFireAfter({ cron, after: now }) }
         : {}),
       ...(at !== undefined ? { next_fire_at: at } : {}),
-      ...(input !== undefined ? { input: JSON.stringify(input) } : {}),
+      // The engine has checked the new input, so an error about the old one is out of date.
+      ...(input !== undefined ? { input: JSON.stringify(input), last_error: null } : {}),
     };
     // Giving the cron it already has changes nothing, and an UPDATE needs something to set.
     if (Object.keys(changes).length > 0) {
@@ -1445,6 +1446,12 @@ function unfinishedRunOf({ trx, scheduleId }: { trx: Tx; scheduleId: string }) {
  * can be starting one, and a run that finishes a moment later only means a
  * tick was skipped that needn't have been.
  *
+ * `scheduledRunFor` runs the workflow's code, which may throw. Then no run is
+ * started: the error's message is saved as the schedule's last_error, and the
+ * schedule is left due, to be tried again on the next call. The rest of this
+ * call passes it over, so the schedules due after it still fire. Starting a
+ * run clears last_error.
+ *
  * The lock is FOR UPDATE SKIP LOCKED, like claimStep's: an orchestrator that
  * finds the row locked by another doesn't wait for it, it moves on, and by the
  * time it looks again the row is no longer due. So a tick starts one run however
@@ -1473,6 +1480,8 @@ async function fireDueSchedules({
   const names = workflows.map((workflow) => workflow.name);
 
   let started = 0;
+  /** The ids of schedules that failed in this call. They stay due, so the search has to pass them over. */
+  const failed: string[] = [];
   for (let i = 0; i < MAX_FIRES_PER_CALL; i++) {
     const fired = await db.transaction().execute(async (trx) => {
       const due = await trx
@@ -1489,6 +1498,7 @@ async function fireDueSchedules({
         .where("workflow", "in", names)
         .where("paused_at", "is", null)
         .where("next_fire_at", "<=", sql<Date>`now()`)
+        .$if(failed.length > 0, (query) => query.where("id", "not in", failed))
         .orderBy("next_fire_at")
         .orderBy("id")
         .limit(1)
@@ -1508,11 +1518,23 @@ async function fireDueSchedules({
           detail: { schedule: due.name, scheduledFor },
         });
       } else {
-        const { definition, concurrency } = scheduledRunFor({
-          workflow: due.workflow,
-          name: due.name,
-          input: due.input,
-        });
+        let scheduledRun: ScheduledRun;
+        try {
+          scheduledRun = scheduledRunFor({
+            workflow: due.workflow,
+            name: due.name,
+            input: due.input,
+          });
+        } catch (err) {
+          await trx
+            .updateTable("schedules")
+            .set({ last_error: err instanceof Error ? err.message : String(err) })
+            .where("id", "=", due.id)
+            .execute();
+          failed.push(due.id);
+          return "failed";
+        }
+        const { definition, concurrency } = scheduledRun;
         await insertRun({
           trx,
           definition,
@@ -1527,7 +1549,7 @@ async function fireDueSchedules({
         .updateTable("schedules")
         .set({
           next_fire_at: due.cron === null ? null : nextFireAfter({ cron: due.cron, after }),
-          ...(unfinished ? {} : { last_fired_at: due.now }),
+          ...(unfinished ? {} : { last_fired_at: due.now, last_error: null }),
         })
         .where("id", "=", due.id)
         .execute();

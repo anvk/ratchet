@@ -3,7 +3,12 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createWorkflowEngine, defineWorkflow, UnknownWorkflowError } from "../src/index.ts";
+import {
+  createWorkflowEngine,
+  defineWorkflow,
+  InvalidScheduleError,
+  UnknownWorkflowError,
+} from "../src/index.ts";
 import { fakeBroker, fakeStore } from "./fakeStore.ts";
 
 const report = defineWorkflow({
@@ -12,12 +17,24 @@ const report = defineWorkflow({
   run: (ctx) => ctx.step("build", () => null),
 });
 
-/** An engine with one workflow, "report", over a store that counts the schedule calls it gets. */
+interface TransferInput {
+  account: { id: string };
+}
+
+/** A workflow whose concurrency key function throws for an input with no account. */
+const transfer = defineWorkflow<TransferInput>({
+  name: "transfer",
+  version: "1",
+  concurrency: { key: (input) => input.account.id, limit: 1 },
+  run: (ctx) => ctx.step("move", () => null),
+});
+
+/** An engine with the workflows "report" and "transfer", over a store that counts the schedule calls it gets. */
 function engineWithFakeStore() {
   const { store, calls } = fakeStore({ workflow: "report" });
   return {
     engine: createWorkflowEngine({
-      workflows: [report],
+      workflows: [report, transfer],
       store,
       messageBroker: fakeBroker().messageBroker,
       settings: { timeoutMs: 60_000 },
@@ -142,4 +159,45 @@ test("delete, pause and resume reject an unknown workflow and an empty name", as
     });
   }
   assert.equal(calls.scheduleCalls, 0);
+});
+
+test("create rejects an input the workflow's concurrency key function throws for", async () => {
+  const { engine, calls } = engineWithFakeStore();
+
+  await assert.rejects(
+    engine.schedules.create({ workflow: "transfer", name: "nightly", cron: "0 2 * * *" }),
+    (err: Error) =>
+      err instanceof InvalidScheduleError &&
+      err.message.startsWith(
+        "Workflow transfer's concurrency key threw for schedule nightly's input: ",
+      ),
+  );
+  assert.equal(calls.scheduleCalls, 0);
+
+  assert.equal(
+    await engine.schedules.create({
+      workflow: "transfer",
+      name: "nightly",
+      cron: "0 2 * * *",
+      input: { account: { id: "a-1" } },
+    }),
+    true,
+  );
+  assert.equal(calls.scheduleCalls, 1);
+});
+
+test("update rejects an input the workflow's concurrency key function throws for, and only checks an input it is given", async () => {
+  const { engine, calls } = engineWithFakeStore();
+
+  await assert.rejects(
+    engine.schedules.update({ workflow: "transfer", name: "nightly", input: { account: null } }),
+    InvalidScheduleError,
+  );
+  assert.equal(calls.scheduleCalls, 0);
+
+  assert.equal(
+    await engine.schedules.update({ workflow: "transfer", name: "nightly", cron: "0 3 * * *" }),
+    true,
+  );
+  assert.equal(calls.scheduleCalls, 1);
 });

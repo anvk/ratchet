@@ -211,8 +211,15 @@ once.
   difference is that it holds back its schedule's next tick until it finishes.
 - **A request that can't be a schedule is refused,** with an
   `InvalidScheduleError`, and nothing changes: a cron that can't be read or
-  never fires, both or neither of `cron` and `at`, an empty name, or a change
-  from one kind of schedule to the other.
+  never fires, both or neither of `cron` and `at`, an empty name, a change
+  from one kind of schedule to the other, or an input the workflow's
+  concurrency `key` function throws for.
+- **A schedule that can't start its run doesn't hold up the others.** If the
+  workflow's `key` function throws when a schedule is due, no run is started
+  and the error's message is saved on the schedule, as `last_error`. The
+  schedule stays due and is tried again every `sweepIntervalMs`; when it
+  works, it starts one run, for the tick it first came due at. `last_error` is
+  cleared when the schedule starts a run or its input is changed.
 
 ## Sleeps
 
@@ -352,9 +359,6 @@ once.
   given.
 - **A schedule can't be told to let its runs overlap.** For runs that may
   overlap, create a second schedule or start them with `startRun`.
-- **A schedule whose input makes the workflow's concurrency `key` throw stops
-  that orchestrator's firing.** The round fails with the error, each round,
-  until the schedule is changed or deleted; schedules due after it wait too.
 - **The engine can't make a step's side effects safe to repeat.** It retries;
   each step has to recognise a repeat itself, with its idempotency key.
 - **A time limit doesn't stop a step's code.** A step that ignores its

@@ -514,7 +514,22 @@ Because the run and the new `next_fire_at` are saved together, there's no moment
 
 An update or a resume locks the same row, so an edit and a firing take turns: the firing skips a row that's being edited and finds it again on its next round.
 
-**The store asks the engine about the run.** A schedule's input is only known once its row is read, and the store has rows but not your code. So the engine hands `fireDueSchedules` a function, `scheduledRunFor`: given a due schedule's workflow and input, it returns the workflow's definition and the concurrency group that input falls in (section 12). If your `key` function throws for a schedule's input, that round of firing fails with the error, and fails again every round until the schedule's input is fixed or the schedule is deleted. Schedules are fired in the order they came due, so the ones due after it wait as well.
+**The store asks the engine about the run.** A schedule's input is only known once its row is read, and the store has rows but not your code. So the engine hands `fireDueSchedules` a function, `scheduledRunFor`: given a due schedule's workflow and input, it returns the workflow's definition and the concurrency group that input falls in (section 12).
+
+**A schedule whose `key` function throws.** `engine.schedules` tries a schedule's input on the workflow's `key` function when the schedule is created, and when its input is changed. If the function throws, the request is refused and nothing is saved. So a saved schedule's input worked when it was saved, and only a later change to the `key` function's code can make it throw when the schedule is due.
+
+When that happens, no run is started. The store saves the error's message on the schedule's row, in **`last_error`**, and leaves the schedule due. The orchestrator also prints the error. The round then carries on with the other due schedules, passing this one over:
+
+```
+round 1:  "nightly" is due → key throws → last_error = "Cannot read properties of undefined"
+          "hourly" is due  → starts its run
+round 2:  "nightly" is still due → key throws again → last_error saved again
+          ...
+          (the key function is fixed and the orchestrator restarted)
+round N:  "nightly" is still due → starts its run, for the tick it first came due at → last_error = null
+```
+
+`last_error` is cleared when the schedule starts a run, and when its input is changed.
 
 **A second line that fails out loud.** Every run a schedule starts records which schedule it was and which tick it was for (`schedule_id` and `scheduled_for`), and the database refuses two runs with the same pair. The lock is what keeps a schedule from firing twice. The rule in the database is there so that a mistake in the locking shows up as an error instead of as a workflow that quietly ran twice. It's also why schedules don't use a run idempotency key (section 16): a repeated key returns the first run without complaint, which would hide exactly this mistake.
 

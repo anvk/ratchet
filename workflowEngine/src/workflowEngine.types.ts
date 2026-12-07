@@ -459,7 +459,8 @@ export interface WorkflowStore {
   /**
    * Changes a schedule. A `cron` that differs from the saved one reschedules it
    * to the next tick after now. An `input` alone leaves its next run where it
-   * was. An `at` moves a one-time schedule's moment. Returns false, changing
+   * was, and clears the schedule's saved error. An `at` moves a one-time
+   * schedule's moment. Returns false, changing
    * nothing, if there is no such schedule, or if it is a one-time schedule that
    * has already fired. Throws InvalidScheduleError if `cron` is given for a
    * one-time schedule, if `at` is given for a repeating one, or if `at` is not
@@ -491,8 +492,12 @@ export interface WorkflowStore {
    * a `schedule_tick_skipped` event on that run and the schedule moves on to its
    * next tick. `scheduledRunFor` is called for each run to start with the
    * schedule's workflow, name and input, and returns the workflow and the run's
-   * concurrency group. Schedules of other workflows are left alone. Returns how
-   * many runs it started; skipped ticks aren't counted.
+   * concurrency group. If it throws, no run is started: the error's message is
+   * saved on the schedule as its `last_error`, the schedule stays due to be
+   * tried again on the next call, and the schedules due after it still fire.
+   * Starting a run clears the schedule's `last_error`. Schedules of other
+   * workflows are left alone. Returns how many runs it started; skipped ticks
+   * and failed schedules aren't counted.
    */
   fireDueSchedules(request: {
     workflows: WorkflowDefinition[];
@@ -673,6 +678,12 @@ export interface WorkflowEngine {
    * runs started by a call or by another schedule, and a run counts until it has
    * succeeded, failed or been cancelled, so one waiting in a concurrency group
    * counts, and so does one that was redriven.
+   *
+   * A schedule's input is tried on the workflow's concurrency key function when
+   * it is saved, and refused if the function throws. If the function throws
+   * when the schedule is due, which takes a change to the workflow's code, no
+   * run is started: the error is saved on the schedule, which is tried again
+   * every sweepIntervalMs. Other schedules fire as usual.
    *
    * Every method throws UnknownWorkflowError for a workflow this engine doesn't
    * have, and InvalidScheduleError for a request that can't be a schedule (see

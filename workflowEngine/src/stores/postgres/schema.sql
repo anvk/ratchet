@@ -74,6 +74,10 @@ CREATE TABLE schedules (
   -- When it last started a run. A tick skipped because its last run was still
   -- going leaves this alone, and is recorded as an event on that run.
   last_fired_at timestamptz,
+  -- Why the schedule's last try at starting a run failed. The schedule stays
+  -- due and is tried again each round. Null once a run is started, or once the
+  -- schedule's input is changed.
+  last_error    text,
   created_at    timestamptz NOT NULL DEFAULT now(),
   -- A repeating schedule always has a next tick.
   CHECK (cron IS NULL OR next_fire_at IS NOT NULL),
