@@ -86,3 +86,61 @@ test("closing twice only closes the store once", async () => {
   await worker;
   assert.equal(calls.closed, 1);
 });
+
+test("a sticky worker told to stop while its step runs doesn't take the run's next step", async () => {
+  const { store, calls } = fakeStore({ workflow: "two", step: "first" });
+  let started = () => {};
+  let release = () => {};
+  const stepStarted = new Promise<void>((resolve) => (started = resolve));
+  const stepReleased = new Promise<void>((resolve) => (release = resolve));
+  const ran: string[] = [];
+  /** Whether each completeStep call asked for the run's next step. */
+  const askedForNext: boolean[] = [];
+
+  const two = defineWorkflow({
+    name: "two",
+    version: "1",
+    async run(ctx) {
+      await ctx.step("first", async () => {
+        ran.push("first");
+        started();
+        await stepReleased;
+      });
+      await ctx.step("second", () => void ran.push("second"));
+    },
+  });
+  const engine = createWorkflowEngine({
+    workflows: [two],
+    store: {
+      ...store,
+      // Like a real store: hands over the run's next step when asked to.
+      completeStep: async ({ claim, claimNext }) => {
+        askedForNext.push(claimNext);
+        const next =
+          claimNext && claim.stepName === "first"
+            ? {
+                ...claim,
+                stepRunId: "step-run-second",
+                stepName: "second",
+                saved: { first: { status: "succeeded" as const, output: null } },
+              }
+            : null;
+        return { completed: true, next };
+      },
+    },
+    messageBroker: fakeBroker().messageBroker,
+    settings: { timeoutMs: 60_000, claimOrder: "sticky" },
+  });
+  const worker = engine.runWorker({ workerId: "worker" });
+  await stepStarted;
+
+  const closing = engine.close();
+  await sleep(20);
+  release();
+  await closing;
+  await worker;
+
+  assert.deepEqual(askedForNext, [false], "it finishes its step without asking for the next");
+  assert.deepEqual(ran, ["first"]);
+  assert.equal(calls.claims, 1);
+});
