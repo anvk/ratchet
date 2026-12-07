@@ -3,25 +3,36 @@ import type { FastifyInstance } from "fastify";
 import type { ScheduleRef, SchedulesResponse } from "../api.types.ts";
 import type { ApiOptions } from "../app.ts";
 import { sendError, toJson, workflowLabel } from "../api.utils.ts";
-import { getSchedule, listSchedules } from "./schedules.queries.ts";
 import { createScheduleBody, scheduleParams, updateScheduleBody } from "./schedules.schemas.ts";
 
 /**
  * Reading schedules, and creating, changing, pausing, resuming and deleting
- * them. Reads go straight to the database; every change goes through the
- * engine, which validates it. Titles come from the app's labels.
+ * them, all through the engine. Titles come from the app's labels.
  */
 export function schedulesRoutes({
   app,
   engine,
   labels,
 }: { app: FastifyInstance; engine: WorkflowEngine } & Pick<ApiOptions, "labels">) {
+  /** Whether the engine has a schedule with this workflow and name. */
+  async function exists({ workflow, name }: ScheduleRef) {
+    const schedules = await engine.schedules.list();
+    return schedules.some((schedule) => schedule.workflow === workflow && schedule.name === name);
+  }
+
   app.get("/schedules", async (): Promise<SchedulesResponse> => {
-    const schedules = await listSchedules();
+    const schedules = await engine.schedules.list();
     return toJson({
       schedules: schedules.map((schedule) => ({
-        ...schedule,
+        workflow: schedule.workflow,
         workflow_title: workflowLabel({ labels, workflow: schedule.workflow }).title,
+        name: schedule.name,
+        cron: schedule.cron,
+        input: schedule.input,
+        next_fire_at: schedule.nextFireAt,
+        last_fired_at: schedule.lastFiredAt,
+        paused_at: schedule.pausedAt,
+        last_error: schedule.lastError,
       })),
     });
   });
@@ -76,7 +87,7 @@ export function schedulesRoutes({
   // schedule is looked up to tell the two apart.
   app.post("/schedules/:workflow/:name/pause", async (req, reply) => {
     const { workflow, name } = scheduleParams.parse(req.params);
-    if (!(await getSchedule({ workflow, name }))) {
+    if (!(await exists({ workflow, name }))) {
       return sendError({ reply, status: 404, error: "Schedule not found" });
     }
     if (!(await engine.schedules.pause({ workflow, name }))) {
@@ -88,7 +99,7 @@ export function schedulesRoutes({
 
   app.post("/schedules/:workflow/:name/resume", async (req, reply) => {
     const { workflow, name } = scheduleParams.parse(req.params);
-    if (!(await getSchedule({ workflow, name }))) {
+    if (!(await exists({ workflow, name }))) {
       return sendError({ reply, status: 404, error: "Schedule not found" });
     }
     if (!(await engine.schedules.resume({ workflow, name }))) {
