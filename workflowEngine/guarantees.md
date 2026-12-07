@@ -139,6 +139,10 @@ they hold while at least one orchestrator is running.
   are saved in one transaction.
 - **The history matches the state.** Every state change writes its event in
   the same transaction.
+- **A run can be read back by its id.** `engine.getRun(runId)` returns its
+  status, input, output and failure, with the steps, sleeps and waits it has
+  asked for so far, in order, or null if there is no such run. Everything in
+  it is from one moment, and reading changes nothing.
 - **A repeated idempotency key starts one run.** Every request with the same
   key gets the same run's id, even when they race.
 - **A step's idempotency key never changes.** It is `runId:stepName` on every

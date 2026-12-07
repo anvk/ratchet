@@ -1,4 +1,9 @@
-import type { FailureReason } from "./workflowEngine.constants.ts";
+import type {
+  FailureReason,
+  StepKind,
+  StepRunStatus,
+  WorkflowRunStatus,
+} from "./workflowEngine.constants.ts";
 
 /** The settings a step may be given where the function asks for it. */
 export interface StepOptions {
@@ -277,6 +282,54 @@ export interface EventFields {
   detail?: unknown;
 }
 
+/** A step, sleep or wait of a run, as `getRun` returns it. */
+export interface RunStep {
+  name: string;
+  kind: StepKind;
+  status: StepRunStatus;
+  /** How many times a step has been claimed. 0 for a sleep or a wait, and for a step no worker has taken yet. */
+  attempt: number;
+  /** What a step returned, or the payload of the signal a wait took. Null until then, and for a sleep. */
+  output: unknown;
+  /** The last error, for a step that has failed or is being retried. */
+  error: string | null;
+  /** Why it failed for good. Set exactly when the status is `failed`. */
+  failureReason: FailureReason | null;
+  /** When a worker first took it. Null for a sleep or a wait. */
+  startedAt: Date | null;
+  finishedAt: Date | null;
+  /**
+   * While it hasn't finished: the moment a step may be claimed, which is later
+   * than now for a step waiting to be retried, the moment a sleep is over, or
+   * the moment a wait gives up.
+   */
+  readyAt: Date;
+}
+
+/** A run and what it has asked for so far, as `getRun` returns it. */
+export interface Run {
+  id: string;
+  /** The workflow's name. */
+  workflow: string;
+  /** The version of the workflow the run started on. */
+  version: string;
+  status: WorkflowRunStatus;
+  input: unknown;
+  /** What the workflow returned. Null unless the run succeeded. */
+  output: unknown;
+  /** Why the run failed, in words. Null unless it failed. */
+  error: string | null;
+  /** Set exactly when the status is `failed`. */
+  failureReason: FailureReason | null;
+  createdAt: Date;
+  /** When its code was first run. Null while the run is queued. */
+  startedAt: Date | null;
+  /** Null until the run has succeeded, failed or been cancelled. */
+  finishedAt: Date | null;
+  /** Its steps, sleeps and waits, in the order the workflow asked for them. */
+  steps: RunStep[];
+}
+
 /** What the engine tells the store about a due schedule's run: the workflow and its concurrency group. */
 export interface ScheduledRun {
   /** The workflow the schedule belongs to. */
@@ -339,6 +392,11 @@ export interface ScheduleName {
  * `run_cancelled` message with it.
  */
 export interface WorkflowStore {
+  /**
+   * Reads a run with its steps, sleeps and waits, all as they were at one
+   * moment. Returns null if there is no such run.
+   */
+  getRun(request: { runId: string }): Promise<Run | null>;
   /**
    * Creates a run and returns its id, saving the workflow's name and version
    * with it if this is the first run of that version. The run has no steps yet: it is marked
@@ -651,6 +709,12 @@ export interface WorkflowEngine {
   }): Promise<string>;
   /** Resumes a failed or cancelled run from the steps that didn't succeed. See WorkflowStore.redriveRun. */
   redriveRun(runId: string): Promise<boolean>;
+  /**
+   * Reads a run: its status, input, output and failure, and the steps, sleeps
+   * and waits it has asked for so far, in order. Null if there is no such run.
+   * It reads what is saved and changes nothing.
+   */
+  getRun(runId: string): Promise<Run | null>;
   /** Stops a run that hasn't finished. See WorkflowStore.cancelRun. */
   cancelRun(runId: string): Promise<boolean>;
   /**

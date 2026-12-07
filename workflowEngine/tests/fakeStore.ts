@@ -38,6 +38,7 @@ export function fakeStore({
     failures: [] as { error: string; final: string | null }[],
   };
   const store: WorkflowStore = {
+    getRun: async () => null,
     startRun: async () => "run",
     advanceRun: async () => false,
     async claimStep({ workerId }) {
