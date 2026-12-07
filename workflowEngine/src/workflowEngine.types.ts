@@ -391,6 +391,23 @@ export interface ScheduleName {
  * Cancelling a run while a worker is running one of its steps saves a
  * `run_cancelled` message with it.
  */
+/** A schedule as `engine.schedules.list` returns it. */
+export interface Schedule extends ScheduleName {
+  /** Five fields, in UTC. Null for a schedule that fires once. */
+  cron: string | null;
+  /** What each of its runs starts with. */
+  input: unknown;
+  /** The tick it fires at next, or would if it weren't paused. Null once a one-time schedule has fired. */
+  nextFireAt: Date | null;
+  /** When it last started a run. Null if it never has. */
+  lastFiredAt: Date | null;
+  /** Since when it has been paused. Null if it isn't. */
+  pausedAt: Date | null;
+  /** Why its last try at starting a run failed. Null once it starts one, or its input is changed. */
+  lastError: string | null;
+  createdAt: Date;
+}
+
 export interface WorkflowStore {
   /**
    * Reads a run with its steps, sleeps and waits, all as they were at one
@@ -516,6 +533,8 @@ export interface WorkflowStore {
    * exist.
    */
   sendSignal(request: { runId: string; name: string; payload: unknown }): Promise<boolean>;
+  /** Reads the schedules of these workflows, ordered by workflow and then name. Schedules of other workflows are left out. */
+  listSchedules(request: { workflows: WorkflowDefinition[] }): Promise<Schedule[]>;
   /**
    * Saves a schedule of a workflow, named by the workflow's name. With `cron`
    * it repeats, and its first run is at the next tick after now. With `at` it
@@ -762,11 +781,17 @@ export interface WorkflowEngine {
    * run is started: the error is saved on the schedule, which is tried again
    * every sweepIntervalMs. Other schedules fire as usual.
    *
-   * Every method throws UnknownWorkflowError for a workflow this engine doesn't
-   * have, and InvalidScheduleError for a request that can't be a schedule (see
-   * that class).
+   * Every method that names a schedule throws UnknownWorkflowError for a
+   * workflow this engine doesn't have, and InvalidScheduleError for a request
+   * that can't be a schedule (see that class).
    */
   readonly schedules: {
+    /**
+     * Reads the schedules of this engine's workflows, ordered by workflow and
+     * then name: what each is set to, when it fires next, whether it is paused,
+     * and the error of its last try if that failed. It changes nothing.
+     */
+    list(): Promise<Schedule[]>;
     /**
      * Saves a schedule, with exactly one of `cron` (repeats; five fields, in UTC:
      * minute, hour, day of month, month, day of week) and `at` (fires once, at
