@@ -115,7 +115,8 @@ least one orchestrator is running.
   new one.** Its step is gone, so its heartbeat fails and its result is
   refused.
 - **A redrive loses no history.** What happened before it stays in the run's
-  events.
+  events. A step that is asked for again gets a new row, with its attempts
+  counted from 1, so its earlier attempts are only in the events.
 - **A run is told when one of its steps is failed by the orchestrator.** The
   orchestrator never runs your code, so it marks the run, and a worker with the
   run's version runs the code, which may catch the failure.
@@ -245,6 +246,9 @@ once.
   for again and sleeps its full time from then.
 - **A sleep can be any whole number of milliseconds, 0 or more.** Anything
   else fails the run with `workflow_error`.
+- **A sleep's length is fixed when the workflow asks for it.** It can't be cut
+  short or made longer, except by cancelling the run. A wait is what ends
+  early: when its signal comes.
 
 ## Signals
 
@@ -259,6 +263,8 @@ once.
 - **A signal is handed to one wait, once.** A wait takes the oldest saved
   signal of its own name, and the wait returns `{ payload }`, with the payload
   the signal was sent with, or null if it was sent with none.
+- **A signal no wait takes stays saved, unread.** Nothing reports a signal
+  whose name no wait of the run ever asks for.
 - **A signal a run is waiting for makes it advance now.** The run is marked
   and a `work_ready` message is saved, in the transaction that saves the
   signal.
@@ -322,90 +328,67 @@ once.
 - **A message decides nothing.** A worker that hears one asks the store: for
   work, through its ordinary loop, or whether a step is still its own. A
   repeated message, or one with nothing behind it, changes nothing.
+- **The Postgres broker's listening connection must reach Postgres directly,**
+  not through a pooler that hands out connections per transaction.
+- **A worker can't start while the broker can't be reached.** `runWorker`
+  throws the connection error.
 
 ## Limitations
 
-- **Lost steps wait for an orchestrator.** With none running, a step whose
-  worker died stays `running`.
-- **A step that blocks the event loop for longer than its lease loses it,**
-  because heartbeats can't run. Give heavy synchronous steps a longer `leaseMs`.
-- **After a redrive, a step's row no longer shows its earlier failure.** The
-  row is new, with its attempts counted from 1. The earlier attempts are only in
-  the run's events.
-- **A run that never finishes keeps its group's slot.** The runs waiting behind
-  it wait for as long as it takes. Every step has a time limit, but a run as a
-  whole has none. A run that is sleeping, or waiting for a signal, keeps its slot meanwhile.
-- **A sleep can't be cut short or made longer.** Its time is fixed when the
-  workflow asks for it. Cancelling the run is the only way to end it early.
-- **A sleep ends a little after its time, never exactly on it:** up to
-  `relayIntervalMs` later while an orchestrator is running, and up to 30
-  seconds later, on a worker's own look, while none is.
-- **A sleep can't be used as a time limit on a step or a wait.** That would
-  take `Promise.race`, which isn't supported: whichever ended later can change
-  the path a replay takes. A wait has its own `timeoutMs`.
+The most serious first.
+
+- **A workflow has rules it must keep, and the engine can't always tell when
+  it doesn't.** It may only wait on `ctx`, and it must take the same path
+  every time it is run with the same saved results, so the clock, random
+  numbers and anything outside the process belong inside a step. Breaking
+  them fails the run where the engine can tell, which is not always.
+- **The engine can't tell when a workflow's code changes.** If you edit the
+  code and leave `version` as it was, workers with either code work on the same
+  runs, and a run in progress carries on with the new code.
+- **The engine can't make a step's side effects safe to repeat.** It retries;
+  each step has to recognise a repeat itself, with its idempotency key.
+- **A step's code can't be forced to stop.** A step that has timed out, or is
+  no longer its worker's, is told through its `abortSignal`: at once for a time
+  limit, and when a heartbeat finds out for a cancel, a lost lease, or a run
+  that finished or was redriven without it. Whether it stops is up to its
+  code. One that ignores the signal carries on in its worker, alongside
+  whatever the worker does next. Either way its result isn't saved.
+- **A cancelled run can't clean up after itself.** Its code isn't run again,
+  so nothing undoes the steps that had finished.
+- **`Promise.race` isn't supported.** Which side wins depends on which finished
+  first, and that isn't saved: the next time the workflow runs, with both
+  finished, the race picks the first one listed. The run fails if that changes
+  its path. So a sleep can't be used as a time limit on a step or a wait; each
+  has its own `timeoutMs`.
+- **Without an orchestrator running, nothing is recovered or scheduled, and
+  the rest is late.** A step whose worker died stays `running`, and no
+  schedule fires. Messages stay in the outbox, so workers find work, and
+  sleeps and time limits that are over, on their own look every 30 seconds.
+  A running step hears of a cancel at its next heartbeat, up to a third of its
+  lease later.
+- **A step that blocks the event loop loses its lease and its time limit.**
+  Heartbeats and the time limit are timers in the worker, and can't run while
+  the step's code doesn't pause. A step blocked for longer than its lease is
+  taken for lost and runs again. Give heavy synchronous steps a longer
+  `leaseMs`.
+- **A run keeps its group's slot until it finishes,** also while it sleeps or
+  waits for a signal. The runs waiting behind it wait for as long as it takes.
+  Every step, sleep and wait has an end, but a run as a whole has no time
+  limit.
 - **A run waits for a given signal name once.** A wait's name is the signal's
   name, and a name is used once in a run. To wait for the same kind of signal
   again, put a counter in the name and send the signal under that name.
-- **A signal no wait takes stays saved, unread.** Nothing reports a signal
-  whose name no wait of the run ever asks for.
-- **A wait can't be told to wait for ever.** A workflow that means that gives
-  a very long `timeoutMs`.
-- **A wait's time limit ends a little late,** as a sleep does, and a signal is
-  handed over up to `relayIntervalMs` after it is sent.
-- **Schedule times are UTC and to the minute,** and a run starts up to
-  `sweepIntervalMs` after its minute. A one-time schedule's `at` is used as
-  given.
-- **A schedule can't be told to let its runs overlap.** For runs that may
-  overlap, create a second schedule or start them with `startRun`.
-- **The engine can't make a step's side effects safe to repeat.** It retries;
-  each step has to recognise a repeat itself, with its idempotency key.
-- **A time limit doesn't stop a step's code.** A step that ignores its
-  `abortSignal` carries on in its worker after it has timed out, alongside
-  whatever the worker does next.
-- **A time limit is a timer in the worker.** A worker that has died, or whose
-  event loop is blocked, can't run it. Then the lease is what recovers the
-  step.
-- **A cancelled run can't clean up after itself.** Its code isn't run again,
-  so nothing undoes the steps that had finished.
-- **A cancel reaches a running step only as fast as its message.** With no
-  orchestrator running, or if the message is lost, the worker hears at its
-  next heartbeat, up to a third of the step's lease later. The run is over at
-  once; the step's code may carry on until then.
-- **Only a cancel has a message.** A step still running when its run finishes
-  without it, or when its run is redriven, is told at its next heartbeat.
-- **A step can't be forced to stop.** A step that is no longer its worker's is
-  told through its `abortSignal`, when a heartbeat finds out. Whether it stops
-  early is up to its code; either way its result is refused.
-- **A workflow has rules it must keep.** It may only wait on `ctx`, and it
-  must take the same path every time it is run with the same saved results, so
-  the clock, random numbers and anything outside the process belong inside a
-  step. Breaking them fails the run where the engine can tell, which is not
-  always.
-- **`Promise.race` over steps isn't supported.** Which step wins depends on
-  which finished first, and that isn't saved: the next time the workflow runs,
-  with both finished, the race picks the first one listed. The run fails if
-  that changes its path.
-- **A workflow's later steps aren't known until it asks for them.** The engine
-  can say what a run has done, not what it will do, or which step waited for
-  which. A picture of a whole workflow has to come from whoever wrote it.
+- **A workflow can't start another workflow and wait for it.**
+- **Schedule times are UTC and to the minute.** A one-time schedule's `at` is
+  used as given.
+- **A step's output must survive being saved as JSON.** The workflow gets back
+  what was saved, so `undefined` comes back as `null` and a `Date` as text.
 - **Every step asks the workflow's code to be run again.** A worker runs it
   once to find a step and once to see what comes next, so the work grows with
   the number of steps a run has saved. It is quick (a few milliseconds with a
   thousand saved steps), but a run isn't meant to have hundreds of thousands
   of steps.
-- **A step's output must survive being saved as JSON.** The workflow gets back
-  what was saved, so `undefined` comes back as `null` and a `Date` as text.
-- **The engine can't tell when a workflow's code changes.** If you edit the
-  code and leave `version` as it was, workers with either code work on the same
-  runs, and a run in progress carries on with the new code.
-- **Workers hear about work only while an orchestrator is running.** With
-  none, messages stay in the outbox and workers find work on their 30-second
-  look.
-- **A worker hears about work, or a cancel, up to `relayIntervalMs` after it
-  is saved,** 100ms by default.
-- **Every waiting worker wakes for one piece of work.** One of them gets it,
-  and the others ask the store and find nothing.
-- **The Postgres broker's listening connection must reach Postgres directly,**
-  not through a pooler that hands out connections per transaction.
-- **A worker can't start while the broker can't be reached.** `runWorker`
-  throws the connection error.
+- **Nothing happens exactly on time.** A worker hears about work, a signal or
+  a cancel up to `relayIntervalMs` after it is saved, 100ms by default. A
+  sleep or a wait's time limit ends up to that long after its moment, never
+  before. A scheduled run starts up to `sweepIntervalMs` after its minute.
