@@ -14,6 +14,7 @@ import type {
   Run,
   RunConcurrency,
   SavedStep,
+  Schedule,
   ScheduledRun,
   ScheduleName,
   StepDefaults,
@@ -1352,6 +1353,36 @@ async function databaseNow(trx: Tx): Promise<Date> {
   return rows[0].now;
 }
 
+/** Reads the schedules of the given workflows, ordered by workflow and then name. */
+async function listSchedules({
+  workflows,
+}: {
+  workflows: WorkflowDefinition[];
+}): Promise<Schedule[]> {
+  if (workflows.length === 0) return [];
+  return db
+    .selectFrom("schedules")
+    .select([
+      "workflow",
+      "name",
+      "cron",
+      "input",
+      "next_fire_at as nextFireAt",
+      "last_fired_at as lastFiredAt",
+      "paused_at as pausedAt",
+      "last_error as lastError",
+      "created_at as createdAt",
+    ])
+    .where(
+      "workflow",
+      "in",
+      workflows.map((workflow) => workflow.name),
+    )
+    .orderBy("workflow")
+    .orderBy("name")
+    .execute();
+}
+
 /** Throws unless `at` is after `now`: a moment that has passed can't be scheduled. */
 function assertAfterNow({ at, now }: { at: Date; now: Date }) {
   if (at <= now) {
@@ -1700,6 +1731,7 @@ export function createPostgresStore(): WorkflowStore {
     redriveRun,
     cancelRun,
     sendSignal,
+    listSchedules,
     createSchedule,
     updateSchedule,
     deleteSchedule,
