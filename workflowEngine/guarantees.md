@@ -187,6 +187,10 @@ once.
   deletes them. Each is a row in the database, not part of a workflow's
   definition or version, so restarting, or deploying a new version, never
   changes one.
+- **Schedules can be read through the engine.** `engine.schedules.list()`
+  returns the schedules of the engine's workflows, ordered by workflow and
+  name: what each is set to, when it fires next and last fired, since when it
+  has been paused, and its `last_error`.
 - **A schedule starts one run per tick, however many orchestrators are
   running.** An orchestrator locks the due schedule's row (skipping rows another
   has locked, such as one being edited), and the run and the move to the next

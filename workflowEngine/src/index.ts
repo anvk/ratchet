@@ -28,6 +28,7 @@ export type {
   ScheduledRun,
   ScheduleName,
   SavedStep,
+  Schedule,
   StepDefaults,
   StepFunction,
   StepOptions,

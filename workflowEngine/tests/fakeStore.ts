@@ -78,6 +78,7 @@ export function fakeStore({
     redriveRun: async () => false,
     cancelRun: async () => false,
     sendSignal: async () => false,
+    listSchedules: async () => [],
     createSchedule: async () => {
       calls.scheduleCalls++;
       return true;
