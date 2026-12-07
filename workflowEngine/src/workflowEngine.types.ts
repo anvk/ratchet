@@ -401,6 +401,19 @@ export interface WorkflowStore {
    */
   sweepExpiredLeases(request: { defaults: StepDefaults }): Promise<number>;
   /**
+   * Deletes runs of these workflows that finished more than `retentionMs` ago,
+   * by the store's clock, with their steps, events and signals: the ones
+   * finished longest first, and no more than a store-defined number in one
+   * call, so a backlog is cleared over several calls. A run that hasn't
+   * finished is never deleted, and neither is one that was redriven, until it
+   * finishes again. Runs of other workflows are left alone. Returns how many
+   * runs it deleted.
+   */
+  deleteFinishedRuns(request: {
+    workflows: WorkflowDefinition[];
+    retentionMs: number;
+  }): Promise<number>;
+  /**
    * Records a failure. If `final` is null and the step has attempts left, the
    * step becomes ready again after a backoff (`retryInMs`). Otherwise it fails
    * for good, with `failureReason` saying why, and the run is advanced in the
@@ -594,7 +607,7 @@ export interface WorkflowEngineSettings {
   leaseMs: number;
   /**
    * How often the orchestrator does its rounds: sweeping expired leases and
-   * starting due scheduled runs.
+   * starting due scheduled runs, and deleting runs older than retentionMs.
    */
   sweepIntervalMs: number;
   /** How many times a step may run, for steps that don't set their own. See StepOptions.maxAttempts. */
@@ -609,6 +622,13 @@ export interface WorkflowEngineSettings {
    * must be given one, so every step has a limit.
    */
   timeoutMs: number;
+  /**
+   * How long a run is kept after it has finished. Once that long has passed,
+   * the orchestrator deletes the run, with its steps, events and signals. It
+   * has no default: an engine not given one deletes nothing. A run that hasn't
+   * finished is never deleted, however old it is.
+   */
+  retentionMs?: number;
 }
 
 /** The settings createWorkflowEngine takes: timeoutMs, and any others to change from their defaults. */

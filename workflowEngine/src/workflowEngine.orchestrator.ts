@@ -22,10 +22,12 @@ import { stepDefaults } from "./workflowEngine.utils.ts";
  * - the lease sweep: each running step whose lease has expired becomes ready
  *   again, so another worker claims it, or fails for good if it has no
  *   attempts left;
- * - schedules: a run is started for each due, unpaused schedule of `workflows`.
+ * - schedules: a run is started for each due, unpaused schedule of `workflows`;
+ * - retention, if the engine has a retentionMs: runs of `workflows` that
+ *   finished longer ago than that are deleted.
  *
- * Either failing, because the store is unreachable, doesn't skip the other,
- * and both are tried again on the next round.
+ * One of them failing, because the store is unreachable, doesn't skip the
+ * others, and all are tried again on the next round.
  *
  * The relay runs beside those rounds, not in them, so a slow sweep never holds
  * a message back.
@@ -48,7 +50,7 @@ export async function runOrchestrator({
   /** Works out a due schedule's run. See WorkflowStore.fireDueSchedules. */
   scheduledRunFor: (schedule: ScheduleName & { input: unknown }) => ScheduledRun;
 }) {
-  const { sweepIntervalMs, relayIntervalMs, errorBackoffMs } = settings;
+  const { sweepIntervalMs, relayIntervalMs, errorBackoffMs, retentionMs } = settings;
 
   /** Waits, but wakes up as soon as the orchestrator is told to stop. */
   const wait = (ms: number) => sleep(ms, undefined, { signal: stopSignal }).catch(() => {});
@@ -56,6 +58,9 @@ export async function runOrchestrator({
   console.log(
     `[orchestrator] relaying messages every ${relayIntervalMs}ms, sweeping expired leases and firing due schedules every ${sweepIntervalMs}ms`,
   );
+  if (retentionMs !== undefined) {
+    console.log(`[orchestrator] deleting runs ${retentionMs}ms after they finish`);
+  }
 
   async function relay() {
     while (!stopSignal.aborted) {
@@ -98,6 +103,14 @@ export async function runOrchestrator({
       if (started > 0) console.log(`[orchestrator] started ${started} scheduled run(s)`);
     } catch (err) {
       console.error("[orchestrator] schedules failed:", err instanceof Error ? err.message : err);
+    }
+    if (retentionMs !== undefined) {
+      try {
+        const deleted = await store.deleteFinishedRuns({ workflows, retentionMs });
+        if (deleted > 0) console.log(`[orchestrator] deleted ${deleted} finished run(s)`);
+      } catch (err) {
+        console.error("[orchestrator] retention failed:", err instanceof Error ? err.message : err);
+      }
     }
     await wait(sweepIntervalMs);
   }

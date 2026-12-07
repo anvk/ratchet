@@ -208,7 +208,7 @@ await ctx.step("score-risk", () => scoreRisk(...), { leaseMs: 10_000 });
 
 ## 9. The orchestrator: when a worker goes silent
 
-The orchestrator (`demo/workflows/orchestrator.ts`) is a separate process running a loop. It has three jobs. This section is about the first. The second, starting runs by the clock, is section 14, and the third, passing messages on to workers, is section 18. Every second (`sweepIntervalMs`) it **sweeps**: it looks for `running` steps whose lease has expired, makes each one **`ready`** again, clears its worker, and writes a `step_lease_expired` event. The next worker that asks claims it as **attempt 2**.
+The orchestrator (`demo/workflows/orchestrator.ts`) is a separate process running a loop. It has four jobs. This section is about the first. The second, starting runs by the clock, is section 14, the third, passing messages on to workers, is section 18, and the fourth, deleting old runs, is section 21. Every second (`sweepIntervalMs`) it **sweeps**: it looks for `running` steps whose lease has expired, makes each one **`ready`** again, clears its worker, and writes a `step_lease_expired` event. The next worker that asks claims it as **attempt 2**.
 
 **A worker crashes:**
 
@@ -729,7 +729,42 @@ Then the function is replayed. `ctx.waitForSignal` hands back `{ payload }` for 
 
 ---
 
-## 21. The store interface: why Postgres is swappable
+## 21. Retention: deleting old runs
+
+Every run leaves rows behind: its own, one for each step, sleep and wait, and an event for everything that happened. An engine keeps them all for ever unless it is told how long to keep them:
+
+```ts
+createWorkflowEngine({
+  ...
+  settings: { timeoutMs: 60_000, retentionMs: 30 * 24 * 60 * 60 * 1000 }, // 30 days
+});
+```
+
+**`retentionMs`** is how long a run is kept after it has **finished**. There is no default. Without it, nothing is ever deleted.
+
+With it, the orchestrator adds a job to its round (section 9). Every `sweepIntervalMs` it asks the store to delete the runs that finished longer ago than that:
+
+```sql
+DELETE FROM workflow_runs WHERE id IN (
+  SELECT r.id FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
+  WHERE w.name IN (...this engine's workflows...)
+    AND r.finished_at < now() - retentionMs
+  ORDER BY r.finished_at
+  LIMIT 1000
+  FOR UPDATE OF r SKIP LOCKED
+)
+```
+
+- **Only finished runs.** A run that is queued, running, sleeping or waiting has no `finished_at`, so it is never found, however old it is. A redrive clears `finished_at`, so a redriven run is kept until it finishes again, and then for `retentionMs` more.
+- **Everything of the run goes with it.** Its steps, events and unread signals point at the run with `ON DELETE CASCADE`, so the database removes them in the same statement.
+- **A thousand at a time.** The runs finished longest go first. A large backlog is cleared over several rounds, a second apart, so no single statement holds many rows for long.
+- **Only this engine's workflows.** Engines running side by side can keep their runs for different lengths of time.
+
+Deleting a run has three consequences. Its idempotency key is free again, so a later `startRun` with that key starts a new run (section 16). A failed run can't be redriven once it is gone, so `retentionMs` is also how long there is to redrive a failure. And the runs a schedule started are that schedule's history, which goes with them.
+
+---
+
+## 22. The store interface: why Postgres is swappable
 
 The engine never writes SQL itself. It only talks to a `WorkflowStore` interface (`workflowEngine.types.ts`):
 
@@ -739,6 +774,7 @@ interface WorkflowStore {
   advanceRun(...)     claimStep(...)
   completeStep(...)   failStep(...)
   extendLease(...)    sweepExpiredLeases()
+  deleteFinishedRuns(...)
   redriveRun(...)     cancelRun(...)
   sendSignal(...)
   createSchedule(...) updateSchedule(...)
@@ -749,7 +785,7 @@ interface WorkflowStore {
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same eighteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same nineteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
@@ -757,7 +793,7 @@ The message broker is swappable the same way. It is a `MessageBroker`, with thre
 
 ---
 
-## 22. The whole picture
+## 23. The whole picture
 
 ```
  Dashboard ──HTTP──▶ API ──startRun──▶ ┌────────────────── Postgres ───────────────────┐
@@ -768,12 +804,13 @@ The message broker is swappable the same way. It is a `MessageBroker`, with thre
                            worker-1   worker-2   worker-3    orchestrator
                                ▲          ▲          ▲       (sweeps expired leases,
                                └──────────┴──────────┴────── fires due schedules,
-                                    "there is work"           relays messages)
+                                    "there is work"           relays messages,
+                                                              deletes old runs)
 ```
 
 1. The **API** starts runs (through the engine) and reads tables for the dashboard.
 2. **Workers** run your code: the workflow function, to find out what it asks for next, and the steps it asks for.
-3. The **orchestrator** gives a step back when its worker goes silent, starts the runs that schedules call for, and tells workers when there is work.
+3. The **orchestrator** gives a step back when its worker goes silent, starts the runs that schedules call for, tells workers when there is work, and deletes runs older than `retentionMs`.
 4. **Postgres** holds everything, so any process can die and restart without losing saved progress.
 
 ---
@@ -784,7 +821,7 @@ The message broker is swappable the same way. It is a `MessageBroker`, with thre
 - **A step that ignores its `abortSignal` keeps running after its time limit.** Its result is thrown away, but the work it does in the meantime still happens.
 - **The engine doesn't know a workflow's shape.** It learns each step when the function asks for it. The diagram in the demo's dashboard is drawn from a description each demo workflow writes by hand, next to its code.
 
-These and the rest are listed in `workflowEngine/guarantees.md`.
+The full list of limitations is in `workflowEngine/guarantees.md`.
 
 ---
 

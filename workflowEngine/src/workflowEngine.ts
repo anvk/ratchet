@@ -80,6 +80,12 @@ export function createWorkflowEngine({
   if (!(Number.isInteger(overrides?.timeoutMs) && overrides.timeoutMs > 0)) {
     throw new Error("An engine needs a whole, positive timeoutMs setting");
   }
+  if (
+    overrides.retentionMs !== undefined &&
+    !(Number.isSafeInteger(overrides.retentionMs) && overrides.retentionMs > 0)
+  ) {
+    throw new Error("An engine's retentionMs must be a whole, positive number");
+  }
   assertUnique(
     workflows.map((w) => w.name),
     "workflow",

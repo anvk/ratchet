@@ -1247,6 +1247,49 @@ async function sendSignal({
   });
 }
 
+/** The most runs one deleteFinishedRuns call deletes, so one call never holds many rows for long. */
+const MAX_DELETES_PER_CALL = 1000;
+
+/**
+ * Deletes the runs of the given workflows that finished more than
+ * `retentionMs` ago, the ones finished longest first, and returns how many.
+ * Their steps, events and signals go with them, by the tables' ON DELETE
+ * CASCADE.
+ *
+ * One statement. It locks the runs it is about to delete and skips any that
+ * are locked, such as one being redriven at that moment: a redrive clears
+ * finished_at, so that run is not found again.
+ */
+async function deleteFinishedRuns({
+  workflows,
+  retentionMs,
+}: {
+  workflows: WorkflowDefinition[];
+  retentionMs: number;
+}): Promise<number> {
+  if (workflows.length === 0) return 0;
+  const names = workflows.map((workflow) => workflow.name);
+
+  const deleted = await db
+    .deleteFrom("workflow_runs")
+    .where(
+      "id",
+      "in",
+      db
+        .selectFrom("workflow_runs as r")
+        .innerJoin("workflows as w", "w.id", "r.workflow_id")
+        .select("r.id")
+        .where("w.name", "in", names)
+        .where("r.finished_at", "<", sql<Date>`now() - ${retentionMs} * interval '1 millisecond'`)
+        .orderBy("r.finished_at")
+        .limit(MAX_DELETES_PER_CALL)
+        .forUpdate("r")
+        .skipLocked(),
+    )
+    .executeTakeFirst();
+  return Number(deleted.numDeletedRows);
+}
+
 /**
  * The database's clock right now, not as of the transaction's start, which can
  * be earlier than a row lock was won. Schedules are timed by it, never by the
@@ -1601,6 +1644,7 @@ export function createPostgresStore(): WorkflowStore {
     failStep,
     extendLease,
     sweepExpiredLeases,
+    deleteFinishedRuns,
     redriveRun,
     cancelRun,
     sendSignal,

@@ -28,6 +28,8 @@ export function fakeStore({
     heartbeats: 0,
     /** What the store answers to that. Set it to false to take the step away. */
     owned: true,
+    /** The retentionMs of each deleteFinishedRuns call, in order. */
+    retentions: [] as number[],
     /** How many schedule methods the engine called on the store. */
     scheduleCalls: 0,
     /** The output of each completeStep call, in order. */
@@ -69,6 +71,10 @@ export function fakeStore({
       return calls.owned;
     },
     sweepExpiredLeases: async () => 0,
+    deleteFinishedRuns: async ({ retentionMs }) => {
+      calls.retentions.push(retentionMs);
+      return 0;
+    },
     redriveRun: async () => false,
     cancelRun: async () => false,
     sendSignal: async () => false,

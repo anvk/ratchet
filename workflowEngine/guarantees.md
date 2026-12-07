@@ -5,9 +5,9 @@ What the engine promises. Each guarantee is backed by a test in
 
 A workflow is code: a function that asks for steps and returns the run's
 output. Workers run that code: the workflow's, to see what it asks for next,
-and the steps'. The guarantees about recovering lost steps, about schedules and
-about relaying messages are kept by the orchestrator, so they hold while at
-least one orchestrator is running.
+and the steps'. The guarantees about recovering lost steps, about schedules,
+about retention and about relaying messages are kept by the orchestrator, so
+they hold while at least one orchestrator is running.
 
 ## Workflows as code
 
@@ -284,6 +284,22 @@ once.
   and takes a signal that was saved in the meantime.
 - **`timeoutMs` is a whole, positive number of milliseconds.** Anything else,
   or none, fails the run with `workflow_error`.
+
+## Retention
+
+- **Nothing is deleted unless the engine is told how long to keep runs.**
+  `retentionMs` has no default. An engine without it keeps every run.
+- **A run is deleted once it has been finished for `retentionMs`,** with its
+  steps, events and signals. The orchestrator does it every `sweepIntervalMs`,
+  the runs finished longest first, up to a thousand a round.
+- **A run that hasn't finished is never deleted,** however old it is: queued,
+  running, sleeping or waiting. A redriven run is kept until it finishes
+  again, and then for `retentionMs` more.
+- **An orchestrator only deletes runs of its own workflows.**
+- **A deleted run is gone.** It can't be redriven, and its idempotency key
+  starts a new run.
+- **`retentionMs` is a whole, positive number of milliseconds.** An engine
+  can't be created with anything else.
 
 ## Messages
 
