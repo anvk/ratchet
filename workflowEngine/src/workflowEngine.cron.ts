@@ -102,15 +102,11 @@ function parseCronItem({
   const [, base, startText, endText, stepText] = match;
   const step = stepText === undefined ? 1 : parseStep({ expression, spec, text: stepText });
   const start = base === "*" ? spec.min : Number(startText);
-  // A lone number only spans to the end when it has a step (`5/20`).
-  const end =
-    base === "*"
-      ? spec.max
-      : endText !== undefined
-        ? Number(endText)
-        : stepText === undefined
-          ? start
-          : spec.max;
+  let end: number;
+  if (base === "*") end = spec.max;
+  else if (endText !== undefined) end = Number(endText);
+  // A lone number only spans to the field's maximum when it has a step (`5/20`).
+  else end = stepText === undefined ? start : spec.max;
   assertInRange({ expression, spec, value: start });
   assertInRange({ expression, spec, value: end });
   if (start > end) {
@@ -139,15 +135,15 @@ function parseCronField({
 
 /** Parses a five-field cron expression, or throws saying what is wrong with it. */
 export function parseCron(expression: string): Cron {
-  const texts = expression.trim().split(/\s+/);
-  if (texts.length !== 5) {
-    const found = expression.trim() === "" ? 0 : texts.length;
+  const fieldTexts = expression.trim().split(/\s+/);
+  if (fieldTexts.length !== 5) {
+    const found = expression.trim() === "" ? 0 : fieldTexts.length;
     throw new InvalidScheduleError(
       `Cron "${expression}": found ${found} fields, but five are needed (minute, hour, day of month, month, day of week)`,
     );
   }
   const [minutes, hours, daysOfMonth, months, daysOfWeek] = CRON_FIELDS.map((spec, i) =>
-    parseCronField({ expression, spec, text: texts[i] }),
+    parseCronField({ expression, spec, text: fieldTexts[i] }),
   );
   return {
     minutes,
@@ -155,8 +151,8 @@ export function parseCron(expression: string): Cron {
     daysOfMonth,
     months,
     daysOfWeek: new Set([...daysOfWeek].map((day) => day % 7)),
-    anyDayOfMonth: texts[2] === "*",
-    anyDayOfWeek: texts[4] === "*",
+    anyDayOfMonth: fieldTexts[2] === "*",
+    anyDayOfWeek: fieldTexts[4] === "*",
   };
 }
 
@@ -181,19 +177,28 @@ export function nextFireAfter({ cron: expression, after }: { cron: string; after
   const cron = parseCron(expression);
   const limit = new Date(after);
   limit.setUTCFullYear(limit.getUTCFullYear() + 5);
-  let t = new Date(Math.floor(after.getTime() / ONE_MINUTE_MS) * ONE_MINUTE_MS + ONE_MINUTE_MS);
-  while (t <= limit) {
-    const [y, mo, d, h] = [t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate(), t.getUTCHours()];
-    if (!cron.months.has(mo + 1)) {
-      t = new Date(Date.UTC(y, mo + 1, 1));
-    } else if (!dayMatches(cron, t)) {
-      t = new Date(Date.UTC(y, mo, d + 1));
-    } else if (!cron.hours.has(h)) {
-      t = new Date(Date.UTC(y, mo, d, h + 1));
-    } else if (!cron.minutes.has(t.getUTCMinutes())) {
-      t = new Date(t.getTime() + ONE_MINUTE_MS);
+  // Starts at the next whole minute, and jumps over whatever the expression
+  // rules out: to the next month, the next day, the next hour, or the next
+  // minute, whichever is the largest unit that doesn't match.
+  let candidate = new Date(
+    Math.floor(after.getTime() / ONE_MINUTE_MS) * ONE_MINUTE_MS + ONE_MINUTE_MS,
+  );
+  while (candidate <= limit) {
+    const year = candidate.getUTCFullYear();
+    // 0 for January, as Date counts months; a cron's months start at 1.
+    const month = candidate.getUTCMonth();
+    const day = candidate.getUTCDate();
+    const hour = candidate.getUTCHours();
+    if (!cron.months.has(month + 1)) {
+      candidate = new Date(Date.UTC(year, month + 1, 1));
+    } else if (!dayMatches(cron, candidate)) {
+      candidate = new Date(Date.UTC(year, month, day + 1));
+    } else if (!cron.hours.has(hour)) {
+      candidate = new Date(Date.UTC(year, month, day, hour + 1));
+    } else if (!cron.minutes.has(candidate.getUTCMinutes())) {
+      candidate = new Date(candidate.getTime() + ONE_MINUTE_MS);
     } else {
-      return t;
+      return candidate;
     }
   }
   throw new InvalidScheduleError(`Cron "${expression}" never fires`);
