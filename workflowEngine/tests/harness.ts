@@ -9,7 +9,6 @@ import { sql } from "kysely";
 import pg from "pg";
 import {
   advance,
-  createWorkflowEngine,
   FINISHED_RUN_STATUSES,
   type AdvanceRun,
   type MessageBroker,
@@ -18,7 +17,6 @@ import {
 } from "../src/index.ts";
 import { createPostgresMessageBroker } from "../src/messageBrokers/postgres/index.ts";
 import { createPostgresStore, db } from "../src/stores/postgres/index.ts";
-import { scheduledWorkflows, workflows } from "./fixtures/workflows.ts";
 
 const WORKER = fileURLToPath(new URL("./fixtures/worker.ts", import.meta.url));
 const SCHEMA = fileURLToPath(new URL("../src/stores/postgres/schema.sql", import.meta.url));
@@ -100,12 +98,6 @@ async function relay() {
  */
 export async function startWorkers(count: number, { relay: relayed = true } = {}) {
   await resetDatabase();
-  await createWorkflowEngine({
-    workflows: [...workflows, ...scheduledWorkflows],
-    store,
-    messageBroker,
-    settings: { timeoutMs: 60_000 },
-  }).sync();
   if (relayed) relaying = relay();
   for (let i = 1; i <= count; i++) {
     const worker = spawn(process.execPath, ["--import", "tsx", WORKER], {

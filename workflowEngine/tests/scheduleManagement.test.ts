@@ -352,7 +352,7 @@ test("resume returns false for a schedule that isn't paused or doesn't exist", a
   assert.deepEqual(await scheduleRow("mg-running"), before);
 });
 
-test("schedules survive sync and an orchestrator restart untouched, paused or not", async () => {
+test("schedules survive an orchestrator restart untouched, paused or not", async () => {
   await engine.schedules.create({
     workflow: WORKFLOW,
     name: "mg-live",
@@ -370,7 +370,6 @@ test("schedules survive sync and an orchestrator restart untouched, paused or no
   const before = await db.selectFrom("schedules").selectAll().orderBy("name").execute();
 
   const restarted = newEngine();
-  await restarted.sync();
   const orchestrator = restarted.runOrchestrator();
   await sleep(300);
   await restarted.close();

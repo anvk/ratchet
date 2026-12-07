@@ -117,7 +117,6 @@ test("a step's own leaseMs wins over the default, and the sticky handoff gets a 
       await ctx.step("default", () => 2);
     },
   });
-  await store.syncWorkflows([leased]);
   const runId = await store.startRun({ definition: leased });
   await advanceAll([leased]);
 
@@ -160,7 +159,6 @@ test("a swept step can't be renewed or finished by the worker that lost it", asy
     version: "1",
     run: (ctx) => ctx.step("only", () => null),
   });
-  await store.syncWorkflows([lost]);
   const runId = await store.startRun({ definition: lost });
   await advanceAll([lost]);
   const claim = await store.claimStep({

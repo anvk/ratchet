@@ -44,7 +44,6 @@ const engine = createWorkflowEngine({
 
 before(async () => {
   await startWorkers(4);
-  await engine.sync();
 });
 after(() => stopWorkers());
 
@@ -164,7 +163,6 @@ test("a key function that throws starts no run", async () => {
     messageBroker,
     settings: { timeoutMs: 60_000 },
   });
-  await pickyEngine.sync();
   await assert.rejects(
     pickyEngine.startRun({ workflow: "concurrency-picky", input: {} }),
     /A run needs a group/,

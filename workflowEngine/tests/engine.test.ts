@@ -150,7 +150,6 @@ test("workers only work on workflows they know", async () => {
     version: "1",
     run: (ctx) => ctx.step("only", () => null),
   });
-  await store.syncWorkflows([foreign]);
   const runId = await store.startRun({ definition: foreign });
 
   // The running workers don't have this workflow, so they neither advance it nor claim from it.
@@ -173,6 +172,33 @@ test("workers only work on workflows they know", async () => {
   assert.equal(claim?.runId, runId);
 });
 
+test("the first run of a workflow's version saves the workflow, and later runs use that row", async () => {
+  const fresh = defineWorkflow({
+    name: "never-seen",
+    version: "1",
+    run: async () => null,
+  });
+  const rows = () =>
+    db.selectFrom("workflows").select("id").where("name", "=", fresh.name).execute();
+  assert.deepEqual(await rows(), []);
+
+  // Started together, so they race to save the row.
+  const runIds = await Promise.all(
+    Array.from({ length: 10 }, () => store.startRun({ definition: fresh })),
+  );
+
+  const [row, ...others] = await rows();
+  assert.deepEqual(others, []);
+  const runs = await db
+    .selectFrom("workflow_runs")
+    .select("workflow_id")
+    .where("id", "in", runIds)
+    .execute();
+  assert.equal(runs.length, 10);
+  assert.ok(runs.every((run) => run.workflow_id === row.id));
+  await db.deleteFrom("workflow_runs").where("id", "in", runIds).execute();
+});
+
 test("a new version of a workflow leaves earlier runs on the version they started with", async () => {
   const version = (text: string) =>
     defineWorkflow({
@@ -190,11 +216,9 @@ test("a new version of a workflow leaves earlier runs on the version they starte
       .executeTakeFirstOrThrow();
 
   const before = version("1");
-  await store.syncWorkflows([before]);
   const oldRun = await store.startRun({ definition: before });
 
   const after = version("2");
-  await store.syncWorkflows([after]);
   const newRun = await store.startRun({ definition: after });
 
   assert.deepEqual(await versionOf(oldRun), { workflow_version: "1", version: "1" });
@@ -242,14 +266,13 @@ test("engine.startRun starts a run by workflow name, and rejects a name it doesn
 test("changing only a workflow's version makes a new version, which workers with the old one leave alone", async () => {
   // Same code, new version: like a deploy that changed what a step does.
   const bumped = { ...pipeline, version: "2" };
-  await store.syncWorkflows([bumped]);
+  const runId = await store.startRun({ definition: bumped });
   const versions = await db
     .selectFrom("workflows")
     .select("version")
     .where("name", "=", pipeline.name)
     .execute();
   assert.deepEqual(versions.map((v) => v.version).sort(), ["1", "2"]);
-  const runId = await store.startRun({ definition: bumped });
   const started = await db
     .selectFrom("workflow_runs")
     .select("workflow_version")

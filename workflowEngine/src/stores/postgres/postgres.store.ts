@@ -84,16 +84,6 @@ const versionIn = (workflows: WorkflowDefinition[]) =>
     workflows.map((workflow) => sql`(${workflow.name}, ${workflow.version})`),
   )})`;
 
-/** Saves each workflow's name and version. Ones already saved are left alone. */
-async function syncWorkflows(workflows: WorkflowDefinition[]) {
-  if (workflows.length === 0) return;
-  await db
-    .insertInto("workflows")
-    .values(workflows.map(({ name, version }) => ({ name, version })))
-    .onConflict((oc) => oc.columns(["name", "version"]).doNothing())
-    .execute();
-}
-
 /**
  * Marks a run as needing its workflow's code run again. For changes made where
  * that code can't be run: by a process that isn't a worker, such as the
@@ -187,8 +177,7 @@ async function markOrWait({ trx, runId, key }: { trx: Tx; runId: string; key: st
 /**
  * Creates a run and returns its id. It has no steps yet: they appear as its
  * code asks for them, once the run is marked to be advanced. That is at once,
- * unless it is in a concurrency group with no slot free. The workflow must
- * already be saved by syncWorkflows.
+ * unless it is in a concurrency group with no slot free.
  */
 async function startRun(request: {
   definition: WorkflowDefinition;
@@ -203,6 +192,9 @@ async function startRun(request: {
  * The body of startRun, inside the caller's transaction, so a schedule can
  * start its run in the same transaction that moves it to its next tick. With
  * `schedule`, the run also records which schedule and tick started it.
+ *
+ * The first run of a workflow's version saves that name and version as a row
+ * of `workflows`, which every run of it points at.
  */
 async function insertRun({
   trx,
@@ -219,6 +211,13 @@ async function insertRun({
   concurrency?: RunConcurrency;
   schedule?: { id: string; name: string; scheduledFor: Date };
 }): Promise<string> {
+  // Does nothing if the row is there. If another transaction is saving it at
+  // this moment, this waits for that one, and the SELECT below then sees its row.
+  await trx
+    .insertInto("workflows")
+    .values({ name: definition.name, version: definition.version })
+    .onConflict((oc) => oc.columns(["name", "version"]).doNothing())
+    .execute();
   const workflow = await trx
     .selectFrom("workflows")
     .select("id")
@@ -1636,7 +1635,6 @@ async function relayMessages({
 
 export function createPostgresStore(): WorkflowStore {
   return {
-    syncWorkflows,
     startRun,
     advanceRun,
     claimStep,

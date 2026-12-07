@@ -339,10 +339,9 @@ export interface ScheduleName {
  * `run_cancelled` message with it.
  */
 export interface WorkflowStore {
-  /** Saves each workflow's name and version, so runs of it can be started. Safe to repeat. */
-  syncWorkflows(workflows: WorkflowDefinition[]): Promise<void>;
   /**
-   * Creates a run and returns its id. The run has no steps yet: it is marked
+   * Creates a run and returns its id, saving the workflow's name and version
+   * with it if this is the first run of that version. The run has no steps yet: it is marked
    * for a worker to advance, which is when its code first runs. With
    * `concurrency`, which the engine works out from the workflow and the input,
    * the run joins that group, and is only marked once it has a slot.
@@ -639,12 +638,6 @@ export type WorkflowEngineSettingsInput = Partial<WorkflowEngineSettings> &
 export interface WorkflowEngine {
   readonly registry: Registry;
   readonly settings: WorkflowEngineSettings;
-  /**
-   * Saves this engine's workflows to its store. Call it before starting runs, in
-   * every process that starts runs; that includes the orchestrator, which starts
-   * scheduled runs.
-   */
-  sync(): Promise<void>;
   /**
    * Starts a run of one of this engine's workflows, by name, and returns its
    * id. Throws UnknownWorkflowError, creating nothing, for any other name. If

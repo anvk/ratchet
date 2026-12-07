@@ -128,6 +128,9 @@ they hold while at least one orchestrator is running.
   runs and new workers take new ones.
 - **A workflow gets a new version when its `version` changes, and only then.**
   `version` is text every workflow must give.
+- **A workflow needs no registering.** The first run of a version saves its
+  name and version with the run, and runs started at the same moment share
+  that one row.
 - **A run records the version it started on.** Its `workflow_version` is the
   definition's `version` at that moment and never changes, whatever is
   deployed later.
@@ -175,10 +178,11 @@ once.
 
 ## Schedules
 
-- **Schedules are created and changed through the engine, and survive restarts
-  and `sync()`.** `engine.schedules` creates, updates, pauses, resumes and
+- **Schedules are created and changed through the engine, and survive
+  restarts.** `engine.schedules` creates, updates, pauses, resumes and
   deletes them. Each is a row in the database, not part of a workflow's
-  definition or version, so syncing or restarting never changes one.
+  definition or version, so restarting, or deploying a new version, never
+  changes one.
 - **A schedule starts one run per tick, however many orchestrators are
   running.** An orchestrator locks the due schedule's row (skipping rows another
   has locked, such as one being edited), and the run and the move to the next

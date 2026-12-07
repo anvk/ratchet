@@ -114,7 +114,7 @@ The schema (`workflowEngine/src/stores/postgres/schema.sql`) has seven tables:
 
 A workflow's steps aren't saved anywhere ahead of time, because they aren't known ahead of time: they are whatever the function asks for. A `step_runs` row appears at the moment a run asks for that step.
 
-On startup, the API and the orchestrator call `engine.sync()`, which saves each workflow's name and `version`. They are the two processes that start runs. A run belongs to the version it started on, and only workers with that same version work on it. The engine can't see inside your function, so `version` is how you tell it the code changed: bump it when you rename, remove or reorder steps, and old runs stay with workers that still have the old code.
+The first run of a workflow's version saves that name and `version` as a row of `workflows`, in the transaction that creates the run, and every later run of that version points at the same row. A run belongs to the version it started on, and only workers with that same version work on it. The engine can't see inside your function, so `version` is how you tell it the code changed: bump it when you rename, remove or reorder steps, and old runs stay with workers that still have the old code.
 
 ---
 
@@ -122,7 +122,7 @@ On startup, the API and the orchestrator call `engine.sync()`, which saves each 
 
 Something calls `startRun`, for example when you press **Start run** in the dashboard. In **one database transaction**, the store:
 
-1. inserts a `workflow_runs` row with status **`queued`**, **marked** as needing its code run (`advance_at` is set);
+1. inserts a `workflow_runs` row with status **`queued`**, **marked** as needing its code run (`advance_at` is set), after saving the workflow's name and version if this is the first run of that version;
 2. writes the event `run_queued`;
 3. saves a `work_ready` message in the `outbox`, so a worker gets told (section 18).
 
@@ -474,7 +474,7 @@ It starts one run at that moment, and its row stays afterwards with nothing left
 
 `false` means the call didn't apply and nothing changed, as with `cancelRun` (section 13). A request that could never be right throws instead: a workflow the engine doesn't have, a cron that can't be read, both a `cron` and an `at`.
 
-Because it's a row, a schedule survives restarts and `engine.sync()`, which only saves each workflow's name and version (section 4). It also means a new database has no schedules until something creates them. Creating the same schedule at every startup is safe: the second time, the name is taken and the call returns `false`.
+Because it's a row, a schedule survives restarts, and deploying a new version of its workflow doesn't touch it. It also means a new database has no schedules until something creates them. Creating the same schedule at every startup is safe: the second time, the name is taken and the call returns `false`.
 
 A schedule belongs to a workflow by name, not to one version of it. Its runs start on whichever version the orchestrator that fires it has.
 
@@ -770,10 +770,10 @@ The engine never writes SQL itself. It only talks to a `WorkflowStore` interface
 
 ```ts
 interface WorkflowStore {
-  syncWorkflows(...)  startRun(...)
-  advanceRun(...)     claimStep(...)
-  completeStep(...)   failStep(...)
-  extendLease(...)    sweepExpiredLeases()
+  startRun(...)       advanceRun(...)
+  claimStep(...)      completeStep(...)
+  failStep(...)       extendLease(...)
+  sweepExpiredLeases()
   deleteFinishedRuns(...)
   redriveRun(...)     cancelRun(...)
   sendSignal(...)
@@ -785,7 +785,7 @@ interface WorkflowStore {
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same nineteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same eighteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 

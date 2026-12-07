@@ -165,16 +165,13 @@ export const engine = createWorkflowEngine({
 They only share the database, so each can run as its own process or
 container.
 
-**Whatever starts runs**, such as your API. `sync()` saves each workflow's
-name and version, which starting a run needs; call it once at startup.
-`startRun` only records the run and returns its id. Workers do the work: this
+**Whatever starts runs**, such as your API. `startRun` only records the run
+and returns its id. Workers do the work: this
 process never runs your workflow's code.
 
 ```ts
 // api.ts
 import { engine } from "./engine.ts";
-
-await engine.sync();
 
 const runId = await engine.startRun({ workflow: "stock-report", input: { ticker: "AAPL" } });
 ```
@@ -200,8 +197,7 @@ await engine.close();
 **One orchestrator**, which must be running: it is the only process that
 tells workers there is work, recovers lost steps and starts scheduled runs. It gives a step to another
 worker when its worker stops sending heartbeats, for example because it
-crashed, and fails a step that has lost its worker on every attempt it had. It
-starts runs too, so it calls `sync()` first.
+crashed, and fails a step that has lost its worker on every attempt it had.
 
 ```ts
 // orchestrator.ts
@@ -209,12 +205,9 @@ import { closeOnSignals } from "@ratchet/engine";
 import { engine } from "./engine.ts";
 
 closeOnSignals(engine);
-await engine.sync();
 await engine.runOrchestrator();
 await engine.close();
 ```
-
-Workers don't call `sync()`.
 
 ### Running in containers
 

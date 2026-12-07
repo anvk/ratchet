@@ -221,7 +221,6 @@ export function createWorkflowEngine({
     registry,
     settings,
     schedules,
-    sync: () => store.syncWorkflows(workflows),
     startRun({ workflow, input, idempotencyKey }) {
       const definition = registry.get(workflow);
       if (!definition) return Promise.reject(new UnknownWorkflowError(workflow));
