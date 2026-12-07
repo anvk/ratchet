@@ -5,6 +5,7 @@ import type {
   Registry,
   RunConcurrency,
   ScheduledRun,
+  ScheduleName,
   WorkflowDefinition,
   WorkflowEngine,
   WorkflowEngineSettingsInput,
@@ -139,6 +140,23 @@ export function createWorkflowEngine({
     }
   }
 
+  /**
+   * Throws InvalidScheduleError if the workflow's concurrency key function
+   * throws for this input: every run the schedule tried to start would fail
+   * the same way.
+   */
+  function assertKeyAccepts({ workflow, name, input }: ScheduleName & { input: unknown }) {
+    try {
+      concurrencyFor({ definition: registry.get(workflow)!, input });
+    } catch (err) {
+      throw new InvalidScheduleError(
+        `Workflow ${workflow}'s concurrency key threw for schedule ${name}'s input: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
   const schedules: WorkflowEngine["schedules"] = {
     async create({ workflow, name, cron, at, input }) {
       assertScheduleTarget({ workflow, name });
@@ -147,6 +165,7 @@ export function createWorkflowEngine({
       }
       if (cron !== undefined) assertCronFires(cron);
       if (at !== undefined) assertValidAt(at);
+      assertKeyAccepts({ workflow, name, input: input ?? {} });
       return store.createSchedule({ workflow, name, cron, at, input: input ?? {} });
     },
     async update({ workflow, name, cron, at, input }) {
@@ -159,6 +178,7 @@ export function createWorkflowEngine({
       }
       if (cron !== undefined) assertCronFires(cron);
       if (at !== undefined) assertValidAt(at);
+      if (input !== undefined) assertKeyAccepts({ workflow, name, input });
       return store.updateSchedule({ workflow, name, cron, at, input });
     },
     async delete({ workflow, name }) {

@@ -80,7 +80,21 @@ export async function runOrchestrator({
       console.error("[orchestrator] sweep failed:", err instanceof Error ? err.message : err);
     }
     try {
-      const started = await store.fireDueSchedules({ workflows, scheduledRunFor });
+      const started = await store.fireDueSchedules({
+        workflows,
+        scheduledRunFor: (schedule) => {
+          try {
+            return scheduledRunFor(schedule);
+          } catch (err) {
+            // The store saves the error on the schedule and goes on to the next one.
+            console.error(
+              `[orchestrator] schedule ${schedule.workflow}/${schedule.name} failed:`,
+              err instanceof Error ? err.message : err,
+            );
+            throw err;
+          }
+        },
+      });
       if (started > 0) console.log(`[orchestrator] started ${started} scheduled run(s)`);
     } catch (err) {
       console.error("[orchestrator] schedules failed:", err instanceof Error ? err.message : err);

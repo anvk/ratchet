@@ -57,6 +57,7 @@ export interface Schedules {
   cron: string | null;
   id: Generated<string>;
   input: Generated<Json>;
+  last_error: string | null;
   last_fired_at: Timestamp | null;
   name: string;
   next_fire_at: Timestamp | null;

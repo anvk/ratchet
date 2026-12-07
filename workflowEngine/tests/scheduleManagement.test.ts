@@ -545,6 +545,68 @@ test("update can't switch a schedule between repeating and firing once", async (
   assert.deepEqual(await scheduleRow("mg-fires-once"), once);
 });
 
+/** Fires like `fire`, except that working out a run for the schedule named `failing` throws. */
+const fireWith = (failing: string, asked: string[] = []) =>
+  store.fireDueSchedules({
+    workflows: [scheduled],
+    scheduledRunFor: ({ workflow, name }) => {
+      asked.push(name);
+      if (name === failing) throw new Error("no account");
+      return { definition: WORKFLOWS.find((w) => w.name === workflow)! };
+    },
+  });
+
+test("a schedule whose run can't be worked out saves the error and stays due, and the one due after it fires", async () => {
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-broken", cron: "* * * * *" });
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-fine", cron: "* * * * *" });
+  const dueAt = await makeDue("mg-broken", 5);
+  await makeDue("mg-fine", 2);
+  const asked: string[] = [];
+
+  assert.equal(await fireWith("mg-broken", asked), 1);
+
+  assert.deepEqual(asked, ["mg-broken", "mg-fine"], "the broken one is tried once a call");
+  const broken = await scheduleRow("mg-broken");
+  assert.equal(broken.last_error, "no account");
+  assert.deepEqual(broken.next_fire_at, dueAt);
+  assert.equal(broken.last_fired_at, null);
+  assert.deepEqual(await runsOf("mg-broken"), []);
+
+  assert.equal((await scheduleRow("mg-fine")).last_error, null);
+  const [run] = await runsOf("mg-fine");
+  await waitForFinish([run.id]);
+});
+
+test("a schedule that failed is tried again on each call, and fires for the tick it was due at once it works", async () => {
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-mended", cron: "* * * * *" });
+  const dueAt = await makeDue("mg-mended", 5);
+
+  assert.equal(await fireWith("mg-mended"), 0);
+  assert.equal(await fireWith("mg-mended"), 0);
+  assert.equal((await scheduleRow("mg-mended")).last_error, "no account");
+
+  assert.equal(await fire(), 1);
+
+  const row = await scheduleRow("mg-mended");
+  assert.equal(row.last_error, null);
+  assert.ok(row.next_fire_at! > (await databaseNow()));
+  const [run] = await runsOf("mg-mended");
+  assert.deepEqual(run.scheduled_for, dueAt);
+  await waitForFinish([run.id]);
+});
+
+test("update of the input clears a schedule's saved error, and an update of the cron doesn't", async () => {
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-cleared", cron: "* * * * *" });
+  await makeDue("mg-cleared");
+  await fireWith("mg-cleared");
+
+  await engine.schedules.update({ workflow: WORKFLOW, name: "mg-cleared", cron: "0 4 * * *" });
+  assert.equal((await scheduleRow("mg-cleared")).last_error, "no account");
+
+  await engine.schedules.update({ workflow: WORKFLOW, name: "mg-cleared", input: { ok: true } });
+  assert.equal((await scheduleRow("mg-cleared")).last_error, null);
+});
+
 test("fires, pauses, resumes, updates and deletes racing on one schedule never deadlock or run a tick twice", async () => {
   await engine.schedules.create({
     workflow: WORKFLOW,
