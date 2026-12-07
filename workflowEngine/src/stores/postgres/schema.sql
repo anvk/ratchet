@@ -137,6 +137,10 @@ CREATE TABLE workflow_runs (
 CREATE INDEX workflow_runs_list_idx ON workflow_runs (created_at DESC, id DESC);
 CREATE INDEX workflow_runs_status_list_idx ON workflow_runs (status, created_at DESC, id DESC);
 
+-- Finds the runs that have been finished the longest, to delete them once
+-- they are older than an engine's retentionMs.
+CREATE INDEX workflow_runs_finished_idx ON workflow_runs (finished_at) WHERE finished_at IS NOT NULL;
+
 -- Counts a group's slots and finds its oldest waiting run, among unfinished runs only.
 CREATE INDEX workflow_runs_group_idx ON workflow_runs (concurrency_key, created_at, id)
   WHERE concurrency_key IS NOT NULL AND finished_at IS NULL;
