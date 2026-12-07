@@ -107,7 +107,6 @@ test("redriving a run that ran out of attempts resumes it from the failed step",
       return called;
     },
   });
-  await store.syncWorkflows([order]);
   const runId = await store.startRun({ definition: order });
   await workUntilFinished([order], runId);
   const failed = await runRow(runId);
@@ -154,7 +153,6 @@ test("a redriven run is queued again, with only its succeeded steps, until a wor
       ]);
     },
   });
-  await store.syncWorkflows([stuck]);
   const runId = await store.startRun({ definition: stuck });
   const advance = advanceFor([stuck]);
   await advanceAll([stuck]);
@@ -224,7 +222,6 @@ test("a worker still holding a step from before a redrive can't renew, finish or
       ]);
     },
   });
-  await store.syncWorkflows([held]);
   const runId = await store.startRun({ definition: held });
   const advance = advanceFor([held]);
   await advanceAll([held]);
@@ -263,7 +260,6 @@ test("a run that failed on a mistake in its code carries on once the code is fix
       return ctx.step("double", () => value * 2);
     },
   });
-  await store.syncWorkflows([buggy]);
   const runId = await store.startRun({ definition: buggy });
   await workUntilFinished([buggy], runId);
   assert.equal((await runRow(runId)).failure_reason, "workflow_error");

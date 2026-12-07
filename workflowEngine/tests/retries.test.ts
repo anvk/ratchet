@@ -175,7 +175,6 @@ test("a workflow can catch a step that ran out of attempts, and carry on", async
     messageBroker,
     settings: { timeoutMs: 60_000 },
   });
-  await engine.sync();
   const worker = engine.runWorker({ workerId: "patient-worker" });
   try {
     const runId = await engine.startRun({ workflow: "patient" });

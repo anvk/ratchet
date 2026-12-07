@@ -57,7 +57,6 @@ const advance = advanceFor(all);
 // time into the past instead of waiting for it.
 before(async () => {
   await startWorkers(0);
-  await store.syncWorkflows(all);
 });
 after(() => stopWorkers());
 

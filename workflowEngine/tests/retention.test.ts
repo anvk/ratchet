@@ -43,7 +43,6 @@ const HOUR = 3_600_000;
 // moving its finished_at into the past.
 before(async () => {
   await startWorkers(0);
-  await store.syncWorkflows(all);
 });
 after(() => stopWorkers());
 

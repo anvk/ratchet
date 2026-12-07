@@ -53,7 +53,6 @@ const engine = createWorkflowEngine({
 // Real worker processes run the fixtures, for the tests about races.
 before(async () => {
   await startWorkers(4);
-  await engine.sync();
 });
 after(() => stopWorkers());
 
@@ -272,7 +271,6 @@ test("a worker running a step of a cancelled run is told at its next heartbeat",
         { leaseMs: 150 },
       ),
   });
-  await store.syncWorkflows([held]);
   const runId = await store.startRun({ definition: held });
   const { stop } = workerFor([held]);
   try {

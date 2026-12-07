@@ -136,7 +136,6 @@ test("a step's own timeoutMs wins over the engine's, and the sticky handoff gets
       await ctx.step("default", () => 2);
     },
   });
-  await store.syncWorkflows([limited]);
   const runId = await store.startRun({ definition: limited });
   await advanceAll([limited]);
 

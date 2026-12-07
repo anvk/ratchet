@@ -50,7 +50,6 @@ const advance = advanceFor(all);
 // hand and look at what each call leaves in the outbox.
 before(async () => {
   await startWorkers(0, { relay: false });
-  await store.syncWorkflows(all);
 });
 after(() => stopWorkers());
 

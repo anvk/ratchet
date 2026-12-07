@@ -43,7 +43,6 @@ async function runToEnd<Input>(
   workerCount = 1,
 ) {
   const engine = engineFor([definition]);
-  await engine.sync();
   const workers = Array.from({ length: workerCount }, (_, i) =>
     engine.runWorker({ workerId: `runs-${definition.name}-${i + 1}` }),
   );
@@ -93,7 +92,6 @@ test("a new run has no steps until a worker runs its code", async () => {
     version: "1",
     run: (ctx) => ctx.step("only", () => "done"),
   });
-  await store.syncWorkflows([waiting]);
   const runId = await store.startRun({ definition: waiting });
 
   const created = await runRow(runId);
@@ -158,7 +156,6 @@ test("steps asked for together are all ready at once, and the workflow goes on w
   });
 
   // By hand first: every one of them is ready before any has run.
-  await store.syncWorkflows([fanOut]);
   const byHand = await store.startRun({ definition: fanOut, input: { items: 3 } });
   await advanceAll([fanOut]);
   assert.deepEqual(
@@ -262,7 +259,6 @@ test("a workflow that stops asking for a step it asked for before fails the run 
     version: "1",
     run: (ctx) => ctx.step(stepName, () => "done"),
   });
-  await store.syncWorkflows([renamed]);
   const runId = await store.startRun({ definition: renamed });
   await advanceAll([renamed]);
   assert.deepEqual(await stepNames(runId), ["first-name"]);
@@ -302,7 +298,6 @@ test("a step the code no longer asks for fails with unknown_step when a worker g
     version: "1",
     run: (ctx) => ctx.step(stepName, () => "done"),
   });
-  await store.syncWorkflows([moved]);
   const runId = await store.startRun({ definition: moved });
   await advanceAll([moved]);
 
@@ -334,7 +329,6 @@ test("if a run's code can't be run, nothing changes and the run stays marked", a
     version: "1",
     run: (ctx) => ctx.step("only", () => "done"),
   });
-  await store.syncWorkflows([fragile]);
   const runId = await store.startRun({ definition: fragile });
 
   // Stands for a worker that dies, or loses its connection, part-way through.
@@ -366,7 +360,6 @@ test("two workers never run the same run's code at once", async () => {
     version: "1",
     run: (ctx) => ctx.step("only", () => "done"),
   });
-  await store.syncWorkflows([once]);
   const runId = await store.startRun({ definition: once });
 
   // The second worker looks while the first is part-way through advancing the
@@ -403,7 +396,6 @@ test("a marked run that another transaction holds is waited for, not missed", as
     version: "1",
     run: (ctx) => ctx.step("only", () => "done"),
   });
-  await store.syncWorkflows([held]);
   const runId = await store.startRun({ definition: held });
 
   // Something that isn't an advance holds the run for a moment, as a lease
@@ -464,7 +456,6 @@ test("when a workflow returns, a step still running is cancelled, told, and its 
     },
   });
   const engine = engineFor([impatient]);
-  await engine.sync();
   const workers = [
     engine.runWorker({ workerId: "impatient-1" }),
     engine.runWorker({ workerId: "impatient-2" }),

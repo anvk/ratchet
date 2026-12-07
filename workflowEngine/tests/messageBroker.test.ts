@@ -37,7 +37,6 @@ async function withWorkerAndOrchestrator(
     messageBroker,
     settings: { timeoutMs: 60_000, backoffMs: 300 },
   });
-  await engine.sync();
   const worker = engine.runWorker({ workerId: "patient" });
   const orchestrator = engine.runOrchestrator();
   try {
