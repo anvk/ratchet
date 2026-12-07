@@ -4,7 +4,7 @@ import type { EventsResponse, RunDetail, RunsResponse, StartRunResponse } from "
 import type { ApiOptions } from "../app.ts";
 import { sendError, stepLabel, toJson, workflowLabel, workflowOutline } from "../api.utils.ts";
 import { getRun, listRunEvents, listRuns } from "./runs.queries.ts";
-import { listRunsQuery, runParams, startRunBody } from "./runs.schemas.ts";
+import { listRunsQuery, runParams, sendSignalBody, startRunBody } from "./runs.schemas.ts";
 
 /**
  * Starting runs and reading them back. Reads go straight to the database;
@@ -84,6 +84,19 @@ export function runsRoutes({
       return sendError({ reply, status: 404, error: "Run not found" });
     }
     if (!(await engine.cancelRun(id))) {
+      return sendError({ reply, status: 409, error: "The run has already finished" });
+    }
+    const body: StartRunResponse = { id };
+    return body;
+  });
+
+  app.post("/runs/:id/signals", async (req, reply) => {
+    const { id } = runParams.parse(req.params);
+    const { name, payload } = sendSignalBody.parse(req.body);
+    if (!(await getRun(id))) {
+      return sendError({ reply, status: 404, error: "Run not found" });
+    }
+    if (!(await engine.sendSignal({ runId: id, name, payload }))) {
       return sendError({ reply, status: 409, error: "The run has already finished" });
     }
     const body: StartRunResponse = { id };

@@ -4,6 +4,7 @@ export {
   REDRIVABLE_FAILURE_REASONS,
   WORKFLOW_RUN_STATUSES,
   type FailureReason,
+  type StepKind,
   type StepRunStatus,
   type WorkflowRunStatus,
 } from "./workflowEngine.constants.ts";

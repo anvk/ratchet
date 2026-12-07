@@ -36,6 +36,11 @@ export class Runs {
     return this.client.post<StartRunResponse>(`/runs/${id}/cancel`, {});
   }
 
+  /** POST /runs/{id}/signals: sends a signal to a run that hasn't finished. */
+  signal(id: string, { name, payload }: { name: string; payload?: unknown }) {
+    return this.client.post<StartRunResponse>(`/runs/${id}/signals`, { name, payload });
+  }
+
   /** POST /runs: starts a run of a workflow and returns its id. */
   start({ workflow, input }: { workflow: string; input: object }) {
     return this.client.post<StartRunResponse>("/runs", { workflow, input });

@@ -12,6 +12,11 @@ export const startRunBody = z.object({
   idempotency_key: z.string().min(1).optional(),
 });
 
+export const sendSignalBody = z.object({
+  name: z.string().trim().min(1),
+  payload: z.unknown().optional(),
+});
+
 export const encodeCursor = (at: string, id: string) => `${at}|${id}`;
 
 const cursor = z
