@@ -249,7 +249,7 @@ export async function postLedger({
 }) {
   await pause({ simulation, minMs: 500, maxMs: 1000 });
   await pool.query(
-    `INSERT INTO ledger_entries (payment_id, account, direction, amount_cents)
+    `INSERT INTO public.ledger_entries (payment_id, account, direction, amount_cents)
      VALUES ($1, $2, 'debit', $4), ($1, $3, 'credit', $4)
      ON CONFLICT (payment_id, direction) DO NOTHING`,
     [paymentId, from, to, amountCents],
