@@ -7,8 +7,13 @@
 --   workflow_runs, step_runs, events  what has been run, and what happened
 --   signals                           what was sent to a run and not yet taken
 --   outbox                            messages for workers
+--
+-- Everything lives in a Postgres schema of its own, named ratchet, so the
+-- tables and types can share a database with tables of any name.
 
-CREATE TYPE workflow_run_status AS ENUM (
+CREATE SCHEMA ratchet;
+
+CREATE TYPE ratchet.workflow_run_status AS ENUM (
   'queued',    -- created or redriven, and its code hasn't run since
   'running',
   'succeeded',
@@ -16,7 +21,7 @@ CREATE TYPE workflow_run_status AS ENUM (
   'cancelled'  -- stopped on purpose, by cancelRun
 );
 
-CREATE TYPE step_run_status AS ENUM (
+CREATE TYPE ratchet.step_run_status AS ENUM (
   'ready',     -- can be claimed now
   'running',
   'succeeded',
@@ -30,11 +35,11 @@ CREATE TYPE step_run_status AS ENUM (
 -- What a row of step_runs is: a step, which a worker runs; a sleep, which
 -- nobody runs and which is over when its time has passed; or a wait, which
 -- nobody runs and which is over when a signal of its name comes.
-CREATE TYPE step_kind AS ENUM ('step', 'sleep', 'wait');
+CREATE TYPE ratchet.step_kind AS ENUM ('step', 'sleep', 'wait');
 
 -- Why a step, and so its run, failed. Statuses say what can happen next, and
 -- every failure is final; this says why, which tells you what to do about it.
-CREATE TYPE failure_reason AS ENUM (
+CREATE TYPE ratchet.failure_reason AS ENUM (
   'non_retryable',      -- the step threw a NonRetryableError, like a declined payment
   'attempts_exhausted', -- it kept throwing until it ran out of attempts
   'lost_worker',        -- it kept losing its worker until it ran out of attempts
@@ -47,7 +52,7 @@ CREATE TYPE failure_reason AS ENUM (
 -- One row per version of a workflow, saved by sync. A workflow is code, so
 -- there is nothing else to save about it: a run belongs to the version it
 -- started on, and only workers with that version work on it.
-CREATE TABLE workflows (
+CREATE TABLE ratchet.workflows (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name        text NOT NULL,
   -- The `version` its author gave the definition, such as "2".
@@ -59,7 +64,7 @@ CREATE TABLE workflows (
 -- One row per schedule: a workflow to start, when, and with what. Created and
 -- changed through the engine; the orchestrator fires a schedule when
 -- next_fire_at has passed and it isn't paused.
-CREATE TABLE schedules (
+CREATE TABLE ratchet.schedules (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   workflow      text NOT NULL,            -- the workflow's name
   name          text NOT NULL,
@@ -85,15 +90,15 @@ CREATE TABLE schedules (
 );
 
 -- Lets the orchestrator find due schedules without reading them all.
-CREATE INDEX schedules_due_idx ON schedules (next_fire_at) WHERE paused_at IS NULL;
+CREATE INDEX schedules_due_idx ON ratchet.schedules (next_fire_at) WHERE paused_at IS NULL;
 
-CREATE TABLE workflow_runs (
+CREATE TABLE ratchet.workflow_runs (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  workflow_id uuid NOT NULL REFERENCES workflows (id),
+  workflow_id uuid NOT NULL REFERENCES ratchet.workflows (id),
   -- The workflow's version when the run started, copied from workflows so it
   -- can be read here without a join. A run never changes version.
   workflow_version text NOT NULL,
-  status      workflow_run_status NOT NULL DEFAULT 'queued',
+  status      ratchet.workflow_run_status NOT NULL DEFAULT 'queued',
   input       jsonb NOT NULL DEFAULT '{}',
   -- Set by the caller. Starting a run with a key already used returns that run.
   idempotency_key text UNIQUE,
@@ -112,7 +117,7 @@ CREATE TABLE workflow_runs (
   -- The message the run failed with. Null unless it did.
   error       text,
   -- Why the run failed: its step's reason, if a step failed it.
-  failure_reason failure_reason,
+  failure_reason ratchet.failure_reason,
   -- The run's concurrency group and how many of its runs may be in progress at
   -- once, both from the workflow when the run started. Null: the run is in no group.
   concurrency_key   text,
@@ -134,23 +139,23 @@ CREATE TABLE workflow_runs (
 );
 
 -- Keyset pagination for the runs list, with and without a status filter.
-CREATE INDEX workflow_runs_list_idx ON workflow_runs (created_at DESC, id DESC);
-CREATE INDEX workflow_runs_status_list_idx ON workflow_runs (status, created_at DESC, id DESC);
+CREATE INDEX workflow_runs_list_idx ON ratchet.workflow_runs (created_at DESC, id DESC);
+CREATE INDEX workflow_runs_status_list_idx ON ratchet.workflow_runs (status, created_at DESC, id DESC);
 
 -- Finds the runs that have been finished the longest, to delete them once
 -- they are older than an engine's retentionMs.
-CREATE INDEX workflow_runs_finished_idx ON workflow_runs (finished_at) WHERE finished_at IS NOT NULL;
+CREATE INDEX workflow_runs_finished_idx ON ratchet.workflow_runs (finished_at) WHERE finished_at IS NOT NULL;
 
 -- Counts a group's slots and finds its oldest waiting run, among unfinished runs only.
-CREATE INDEX workflow_runs_group_idx ON workflow_runs (concurrency_key, created_at, id)
+CREATE INDEX workflow_runs_group_idx ON ratchet.workflow_runs (concurrency_key, created_at, id)
   WHERE concurrency_key IS NOT NULL AND finished_at IS NULL;
 
 -- Finds a schedule's unfinished run, which makes its next tick start nothing.
-CREATE INDEX workflow_runs_schedule_open_idx ON workflow_runs (schedule_id, created_at, id)
+CREATE INDEX workflow_runs_schedule_open_idx ON ratchet.workflow_runs (schedule_id, created_at, id)
   WHERE schedule_id IS NOT NULL AND finished_at IS NULL;
 
 -- Lets a worker find a run whose code is due to be run.
-CREATE INDEX workflow_runs_advance_idx ON workflow_runs (advance_at)
+CREATE INDEX workflow_runs_advance_idx ON ratchet.workflow_runs (advance_at)
   WHERE advance_at IS NOT NULL;
 
 -- One row per step, sleep or wait a run's code has asked for, created when it
@@ -158,14 +163,14 @@ CREATE INDEX workflow_runs_advance_idx ON workflow_runs (advance_at)
 -- then `succeeded`, with its signal's payload as its output, or `timed_out`.
 -- Either is `skipped` if its run finished first. Neither is ever claimed, so
 -- the columns about attempts, workers and leases stay empty for them.
-CREATE TABLE step_runs (
+CREATE TABLE ratchet.step_runs (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  run_id      uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  run_id      uuid NOT NULL REFERENCES ratchet.workflow_runs (id) ON DELETE CASCADE,
   name        text NOT NULL,
-  kind        step_kind NOT NULL DEFAULT 'step',
+  kind        ratchet.step_kind NOT NULL DEFAULT 'step',
   -- The order in which the workflow asked for its steps, sleeps and waits.
   position    int  NOT NULL,
-  status      step_run_status NOT NULL DEFAULT 'ready',
+  status      ratchet.step_run_status NOT NULL DEFAULT 'ready',
   -- The settings the workflow gave where it asked for the step. Null means the
   -- engine's default.
   lease_ms     int CHECK (lease_ms > 0),
@@ -187,7 +192,7 @@ CREATE TABLE step_runs (
   -- lease with a heartbeat. After that, the orchestrator makes the step ready again.
   lease_expires_at timestamptz,
   -- Set exactly when the step has failed.
-  failure_reason failure_reason,
+  failure_reason ratchet.failure_reason,
   CHECK ((status = 'failed') = (failure_reason IS NOT NULL)),
   CHECK (status <> 'sleeping' OR kind = 'sleep'),
   CHECK (kind <> 'sleep' OR status IN ('sleeping', 'succeeded', 'skipped')),
@@ -199,28 +204,28 @@ CREATE TABLE step_runs (
 
 -- Small because it covers only claimable steps, however much history builds up.
 -- Also serves retries: a step waiting to retry is ready with ready_at in the future.
-CREATE INDEX step_runs_claim_idx ON step_runs (ready_at, id) WHERE status = 'ready';
+CREATE INDEX step_runs_claim_idx ON ratchet.step_runs (ready_at, id) WHERE status = 'ready';
 -- Lets the orchestrator find expired leases without scanning finished steps.
-CREATE INDEX step_runs_lease_idx ON step_runs (lease_expires_at) WHERE status = 'running';
+CREATE INDEX step_runs_lease_idx ON ratchet.step_runs (lease_expires_at) WHERE status = 'running';
 
 -- One row per signal sent to a run that no wait has taken. A wait takes the
 -- oldest signal of its own name: the row is deleted and its payload becomes
 -- the wait's output. So a signal sent before its wait is asked for is kept
 -- here until then.
-CREATE TABLE signals (
+CREATE TABLE ratchet.signals (
   id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  run_id     uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  run_id     uuid NOT NULL REFERENCES ratchet.workflow_runs (id) ON DELETE CASCADE,
   name       text NOT NULL,
   payload    jsonb NOT NULL DEFAULT 'null',
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX signals_run_idx ON signals (run_id, name, id);
+CREATE INDEX signals_run_idx ON ratchet.signals (run_id, name, id);
 
 -- Append-only history, written in the same transaction as each state change.
-CREATE TABLE events (
+CREATE TABLE ratchet.events (
   id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  run_id    uuid NOT NULL REFERENCES workflow_runs (id) ON DELETE CASCADE,
+  run_id    uuid NOT NULL REFERENCES ratchet.workflow_runs (id) ON DELETE CASCADE,
   step_name text,
   type      text NOT NULL,
   attempt   int,
@@ -230,11 +235,11 @@ CREATE TABLE events (
   at        timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
-CREATE INDEX events_run_idx ON events (run_id, id);
+CREATE INDEX events_run_idx ON ratchet.events (run_id, id);
 
 -- One row per message, saved in the same transaction as the change it is
 -- about, so there is a message exactly when the change was saved.
-CREATE TABLE outbox (
+CREATE TABLE ratchet.outbox (
   id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   -- 'work_ready': there is a run to advance or a step to claim. It doesn't say
   -- which.
@@ -251,4 +256,4 @@ CREATE TABLE outbox (
   CHECK ((type = 'run_cancelled') = (run_id IS NOT NULL))
 );
 
-CREATE INDEX outbox_available_idx ON outbox (available_at, id);
+CREATE INDEX outbox_available_idx ON ratchet.outbox (available_at, id);

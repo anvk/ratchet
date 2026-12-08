@@ -100,7 +100,7 @@ Replay never runs a step. It only finds out what the function wants next. The st
 
 ## 4. The tables
 
-The schema (`workflowEngine/src/stores/postgres/schema.sql`) has seven tables:
+The schema (`workflowEngine/src/stores/postgres/schema.sql`) has seven tables. They live in a Postgres schema of their own, named `ratchet`, so in SQL a table's full name is `ratchet.workflow_runs`. Your own tables in the same database can have any names, even these.
 
 | Table           | Holds                                                                                                                                    |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |

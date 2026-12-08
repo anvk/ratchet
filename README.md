@@ -232,6 +232,9 @@ dashboard on top.
 
 ## Data model
 
+The engine's tables and types live in a Postgres schema of their own, named
+`ratchet`, so they can share a database with tables of any name.
+
 | Table           | Holds                                                                                        |
 | --------------- | -------------------------------------------------------------------------------------------- |
 | `workflows`     | One row per version of a workflow, with its `version`                                        |

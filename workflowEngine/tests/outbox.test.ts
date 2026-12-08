@@ -179,7 +179,7 @@ test("a step that will retry saves a message held back until its backoff is over
 
   const step = await db
     .selectFrom("step_runs as sr")
-    .select(sql<boolean>`sr.ready_at = (SELECT available_at FROM outbox)`.as("sameMoment"))
+    .select(sql<boolean>`sr.ready_at = (SELECT available_at FROM ratchet.outbox)`.as("sameMoment"))
     .where("sr.id", "=", first.stepRunId)
     .executeTakeFirstOrThrow();
   assert.equal(step.sameMoment, true, "the message is due when the step can be claimed");

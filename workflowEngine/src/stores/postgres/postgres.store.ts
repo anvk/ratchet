@@ -578,8 +578,8 @@ async function stopUnfinishedSteps({
   const steps = await trx
     .updateTable("step_runs")
     .set({
-      status: sql`CASE WHEN status = 'running' THEN 'failed' ELSE 'skipped' END::step_run_status`,
-      failure_reason: sql`CASE WHEN status = 'running' THEN 'cancelled' END::failure_reason`,
+      status: sql`CASE WHEN status = 'running' THEN 'failed' ELSE 'skipped' END::ratchet.step_run_status`,
+      failure_reason: sql`CASE WHEN status = 'running' THEN 'cancelled' END::ratchet.failure_reason`,
       error: sql`CASE WHEN status = 'running' THEN ${error} ELSE error END`,
       finished_at: sql<Date>`now()`,
       lease_expires_at: null,
@@ -1408,14 +1408,18 @@ async function deleteFinishedRuns({
       "id",
       "in",
       db
-        .selectFrom("workflow_runs as r")
-        .innerJoin("workflows as w", "w.id", "r.workflow_id")
-        .select("r.id")
-        .where("w.name", "in", namesOf(workflows))
-        .where("r.finished_at", "<", fromNow(-retentionMs))
-        .orderBy("r.finished_at")
+        .selectFrom("workflow_runs")
+        .select("id")
+        // Not a join, so that only the runs are locked.
+        .where(
+          "workflow_id",
+          "in",
+          db.selectFrom("workflows").select("id").where("name", "in", namesOf(workflows)),
+        )
+        .where("finished_at", "<", fromNow(-retentionMs))
+        .orderBy("finished_at")
         .limit(MAX_DELETES_PER_CALL)
-        .forUpdate("r")
+        .forUpdate()
         .skipLocked(),
     )
     .executeTakeFirst();

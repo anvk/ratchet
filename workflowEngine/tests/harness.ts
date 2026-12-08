@@ -67,6 +67,10 @@ async function resetDatabase() {
   await admin.connect();
   await admin.query(`DROP DATABASE IF EXISTS ${TEST_DATABASE} WITH (FORCE)`);
   await admin.query(`CREATE DATABASE ${TEST_DATABASE}`);
+  // Postgres looks first in a schema named after the user, and the local user
+  // is named like the engine's schema. Without this, a query that left the
+  // schema out would pass here and fail for any other user.
+  await admin.query(`ALTER DATABASE ${TEST_DATABASE} SET search_path = public`);
   await admin.end();
 
   const test = new pg.Client({ connectionString: testDatabaseUrl });
