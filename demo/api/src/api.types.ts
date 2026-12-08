@@ -137,6 +137,11 @@ export interface ScheduleInfo {
   input: unknown;
   /** When it was paused. Null unless paused. */
   paused_at: string | null;
+  /**
+   * Why its last try at starting a run failed. Null once it starts one. While
+   * it is set, the schedule is still due and is tried again every round.
+   */
+  last_error: string | null;
 }
 
 /** The schedule a change was made to, returned by the routes that change one. */
