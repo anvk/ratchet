@@ -1,9 +1,13 @@
 import { InvalidScheduleError, UnknownWorkflowError, type WorkflowEngine } from "@ratchet/engine";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import type { ScheduleRef, SchedulesResponse } from "../api.types.ts";
 import type { ApiOptions } from "../app.ts";
 import { sendError, toJson, workflowLabel } from "../api.utils.ts";
 import { createScheduleBody, scheduleParams, updateScheduleBody } from "./schedules.schemas.ts";
+
+/** Whether an error is the engine refusing a request that could never be right, which is the caller's mistake. */
+const isBadRequest = (err: unknown): err is UnknownWorkflowError | InvalidScheduleError =>
+  err instanceof UnknownWorkflowError || err instanceof InvalidScheduleError;
 
 /**
  * Reading schedules, and creating, changing, pausing, resuming and deleting
@@ -48,11 +52,10 @@ export function schedulesRoutes({
         });
       }
     } catch (err) {
-      if (!(err instanceof UnknownWorkflowError || err instanceof InvalidScheduleError)) throw err;
+      if (!isBadRequest(err)) throw err;
       return sendError({ reply, status: 400, error: err.message });
     }
-    const body: ScheduleRef = { workflow, name };
-    return reply.code(201).send(body);
+    return reply.code(201).send({ workflow, name } satisfies ScheduleRef);
   });
 
   app.patch("/schedules/:workflow/:name", async (req, reply) => {
@@ -67,11 +70,10 @@ export function schedulesRoutes({
         });
       }
     } catch (err) {
-      if (!(err instanceof UnknownWorkflowError || err instanceof InvalidScheduleError)) throw err;
+      if (!isBadRequest(err)) throw err;
       return sendError({ reply, status: 400, error: err.message });
     }
-    const body: ScheduleRef = { workflow, name };
-    return body;
+    return { workflow, name } satisfies ScheduleRef;
   });
 
   app.delete("/schedules/:workflow/:name", async (req, reply) => {
@@ -79,33 +81,44 @@ export function schedulesRoutes({
     if (!(await engine.schedules.delete({ workflow, name }))) {
       return sendError({ reply, status: 404, error: "Schedule not found" });
     }
-    const body: ScheduleRef = { workflow, name };
-    return body;
+    return { workflow, name } satisfies ScheduleRef;
   });
 
-  // The engine's false means "missing or already in that state", so the
-  // schedule is looked up to tell the two apart.
-  app.post("/schedules/:workflow/:name/pause", async (req, reply) => {
-    const { workflow, name } = scheduleParams.parse(req.params);
-    if (!(await exists({ workflow, name }))) {
+  /**
+   * Pauses or resumes a schedule. The engine's false means "missing or already
+   * in that state", so the schedule is looked up first to tell the two apart:
+   * `404` if there is none, and `409` if it is already as asked.
+   */
+  async function setPaused({
+    reply,
+    schedule,
+    paused,
+  }: {
+    reply: FastifyReply;
+    schedule: ScheduleRef;
+    paused: boolean;
+  }) {
+    if (!(await exists(schedule))) {
       return sendError({ reply, status: 404, error: "Schedule not found" });
     }
-    if (!(await engine.schedules.pause({ workflow, name }))) {
-      return sendError({ reply, status: 409, error: "The schedule is already paused" });
+    const changed = paused
+      ? await engine.schedules.pause(schedule)
+      : await engine.schedules.resume(schedule);
+    if (!changed) {
+      return sendError({
+        reply,
+        status: 409,
+        error: paused ? "The schedule is already paused" : "The schedule isn't paused",
+      });
     }
-    const body: ScheduleRef = { workflow, name };
-    return body;
-  });
+    return schedule;
+  }
 
-  app.post("/schedules/:workflow/:name/resume", async (req, reply) => {
-    const { workflow, name } = scheduleParams.parse(req.params);
-    if (!(await exists({ workflow, name }))) {
-      return sendError({ reply, status: 404, error: "Schedule not found" });
-    }
-    if (!(await engine.schedules.resume({ workflow, name }))) {
-      return sendError({ reply, status: 409, error: "The schedule isn't paused" });
-    }
-    const body: ScheduleRef = { workflow, name };
-    return body;
-  });
+  app.post("/schedules/:workflow/:name/pause", async (req, reply) =>
+    setPaused({ reply, schedule: scheduleParams.parse(req.params), paused: true }),
+  );
+
+  app.post("/schedules/:workflow/:name/resume", async (req, reply) =>
+    setPaused({ reply, schedule: scheduleParams.parse(req.params), paused: false }),
+  );
 }

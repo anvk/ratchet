@@ -1,5 +1,5 @@
 import { UnknownWorkflowError, type WorkflowEngine } from "@ratchet/engine";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import type { EventsResponse, RunDetail, RunsResponse, StartRunResponse } from "../api.types.ts";
 import type { ApiOptions } from "../app.ts";
 import { sendError, stepLabel, toJson, workflowLabel, workflowOutline } from "../api.utils.ts";
@@ -61,46 +61,57 @@ export function runsRoutes({
     return body;
   });
 
-  // Through the engine too: resuming a run changes its steps and writes events.
+  /**
+   * Makes a change to a run through the engine, so its transaction and events
+   * stay intact. The engine's false means "no such run, or not one this can be
+   * done to", so the run is looked up first to tell the two apart: `404` if
+   * there is none, and `409` with `refused` if the engine said no.
+   */
+  async function changeRun({
+    reply,
+    id,
+    change,
+    refused,
+  }: {
+    reply: FastifyReply;
+    id: string;
+    change: () => Promise<boolean>;
+    refused: string;
+  }) {
+    if (!(await getRun(id))) return sendError({ reply, status: 404, error: "Run not found" });
+    if (!(await change())) return sendError({ reply, status: 409, error: refused });
+    return { id } satisfies StartRunResponse;
+  }
+
   app.post("/runs/:id/redrive", async (req, reply) => {
     const { id } = runParams.parse(req.params);
-    if (!(await getRun(id))) {
-      return sendError({ reply, status: 404, error: "Run not found" });
-    }
-    if (!(await engine.redriveRun(id))) {
-      return sendError({
-        reply,
-        status: 409,
-        error: "Only a run that was cancelled, or failed for a redrivable reason, can be redriven",
-      });
-    }
-    const body: StartRunResponse = { id };
-    return body;
+    return changeRun({
+      reply,
+      id,
+      change: () => engine.redriveRun(id),
+      refused: "Only a run that was cancelled, or failed for a redrivable reason, can be redriven",
+    });
   });
 
   app.post("/runs/:id/cancel", async (req, reply) => {
     const { id } = runParams.parse(req.params);
-    if (!(await getRun(id))) {
-      return sendError({ reply, status: 404, error: "Run not found" });
-    }
-    if (!(await engine.cancelRun(id))) {
-      return sendError({ reply, status: 409, error: "The run has already finished" });
-    }
-    const body: StartRunResponse = { id };
-    return body;
+    return changeRun({
+      reply,
+      id,
+      change: () => engine.cancelRun(id),
+      refused: "The run has already finished",
+    });
   });
 
   app.post("/runs/:id/signals", async (req, reply) => {
     const { id } = runParams.parse(req.params);
     const { name, payload } = sendSignalBody.parse(req.body);
-    if (!(await getRun(id))) {
-      return sendError({ reply, status: 404, error: "Run not found" });
-    }
-    if (!(await engine.sendSignal({ runId: id, name, payload }))) {
-      return sendError({ reply, status: 409, error: "The run has already finished" });
-    }
-    const body: StartRunResponse = { id };
-    return body;
+    return changeRun({
+      reply,
+      id,
+      change: () => engine.sendSignal({ runId: id, name, payload }),
+      refused: "The run has already finished",
+    });
   });
 
   app.get("/runs/:id/events", async (req): Promise<EventsResponse> => {
