@@ -2,28 +2,21 @@ import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import type { ScheduleRef } from "@ratchet/api/types";
 import { WORKFLOW_RUN_STATUSES, type WorkflowRunStatus } from "@ratchet/engine/constants";
-import { useStartRuns } from "../hooks/mutations/useStartRuns";
 import { useRuns } from "../hooks/queries/useRuns";
 import { useSchedules } from "../hooks/queries/useSchedules";
-import { useWorkflows } from "../hooks/queries/useWorkflows";
 import { Age } from "../components/Age";
 import { Elapsed } from "../components/Elapsed";
 import { StatusBadge } from "../components/StatusBadge";
 import { FAILURE_REASON_LABELS, RUN_STATUS_LABELS } from "../constants/statuses";
+import { CELL_CLASSES } from "../constants/table";
 import { URLS } from "../urls";
 import { formatDuration, formatUtcMinute } from "../utils/format";
 import { Button } from "../components/Button";
 import { ErrorMessage } from "../components/ErrorMessage";
 import { SchedulesPanel } from "../components/SchedulesPanel";
-import { Select } from "../components/Select";
+import { StartRunForm } from "../components/StartRunForm";
 
 const TABS = WORKFLOW_RUN_STATUSES;
-
-/** Shared by every table cell. */
-const CELL_CLASSES = "border-b border-line px-3.5 py-2.25 text-left";
-
-/** How many runs the Start button can start at once. */
-const RUN_COUNTS = [1, 5, 10, 25, 50];
 
 export function RunsPage() {
   const navigate = useNavigate();
@@ -37,16 +30,10 @@ export function RunsPage() {
   const schedule: ScheduleRef | null =
     scheduleWorkflow && scheduleName ? { workflow: scheduleWorkflow, name: scheduleName } : null;
   const [cursors, setCursors] = useState<string[]>([]);
-  const [workflowName, setWorkflowName] = useState<string | null>(null);
-  const [presetIndex, setPresetIndex] = useState(0);
-  const [runCount, setRunCount] = useState(1);
   const cursor = cursors.at(-1) ?? null;
 
   const { data, error } = useRuns({ status: tab, schedule, cursor });
-  const { data: workflows } = useWorkflows();
   const { data: schedules } = useSchedules();
-  const workflow = workflows?.find((w) => w.name === workflowName) ?? workflows?.[0];
-  const start = useStartRuns();
 
   /** Goes to the first page of a status's runs, of `of`'s runs if it names a schedule. */
   function showRuns({ status, of }: { status: WorkflowRunStatus | "all"; of: ScheduleRef | null }) {
@@ -58,97 +45,20 @@ export function RunsPage() {
 
   const selectTab = (next: WorkflowRunStatus | "all") => showRuns({ status: next, of: schedule });
 
-  function startRuns() {
-    if (!workflow) return;
-    const input = workflow.presets[presetIndex]?.input ?? {};
-    start.mutate(
-      { workflow: workflow.name, input, count: runCount },
-      {
-        // One run opens its page. Several stay on the list, so they can be watched together.
-        onSuccess: (runs) => {
-          if (runs.length === 1) navigate(URLS.runs.details({ id: runs[0].id }));
-          else showRuns({ status: "all", of: null });
-        },
-      },
-    );
+  /** One run opens its page. Several stay on the list, so they can be watched together. */
+  function onStarted(runs: { id: string }[]) {
+    if (runs.length === 1) navigate(URLS.runs.details({ id: runs[0].id }));
+    else showRuns({ status: "all", of: null });
   }
 
-  const totalRuns = data ? Object.values(data.counts).reduce((a, b) => a + b, 0) : 0;
+  const totalRuns = data ? Object.values(data.counts).reduce((sum, count) => sum + count, 0) : 0;
 
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-[22px] font-semibold">Workflow runs</h1>
-        <form
-          className="flex flex-wrap items-center gap-2.5"
-          onSubmit={(e) => {
-            e.preventDefault();
-            startRuns();
-          }}
-        >
-          <label className="sr-only" htmlFor="workflow">
-            Workflow
-          </label>
-          <Select
-            id="workflow"
-            value={workflow?.name ?? ""}
-            onChange={(e) => {
-              setWorkflowName(e.target.value);
-              setPresetIndex(0);
-            }}
-          >
-            {workflows?.map((w) => (
-              <option key={w.name} value={w.name}>
-                {w.title}
-              </option>
-            ))}
-          </Select>
-          {workflow && workflow.presets.length > 0 && (
-            <>
-              <label className="sr-only" htmlFor="preset">
-                Input
-              </label>
-              <Select
-                id="preset"
-                value={presetIndex}
-                onChange={(e) => setPresetIndex(Number(e.target.value))}
-              >
-                {workflow.presets.map((preset, i) => (
-                  <option key={preset.label} value={i}>
-                    {preset.label}
-                  </option>
-                ))}
-              </Select>
-            </>
-          )}
-          <label className="sr-only" htmlFor="run-count">
-            How many runs
-          </label>
-          <Select
-            id="run-count"
-            value={runCount}
-            onChange={(e) => setRunCount(Number(e.target.value))}
-          >
-            {RUN_COUNTS.map((n) => (
-              <option key={n} value={n}>
-                × {n}
-              </option>
-            ))}
-          </Select>
-          <Button variant="primary" type="submit" disabled={!workflow || start.isPending}>
-            {start.isPending
-              ? "Starting…"
-              : runCount === 1
-                ? "Start run"
-                : `Start ${runCount} runs`}
-          </Button>
-        </form>
+        <StartRunForm onStarted={onStarted} />
       </div>
-      {start.error && (
-        <ErrorMessage>
-          Could not start {runCount === 1 ? "the run" : "every run"}: {start.error.message}
-        </ErrorMessage>
-      )}
 
       {schedules && schedules.length > 0 && (
         <SchedulesPanel
@@ -174,15 +84,15 @@ export function RunsPage() {
         >
           All <Count>{totalRuns}</Count>
         </Button>
-        {TABS.map((t) => (
+        {TABS.map((status) => (
           <Button
-            key={t}
+            key={status}
             variant="tab"
             role="tab"
-            aria-selected={tab === t}
-            onClick={() => selectTab(t)}
+            aria-selected={tab === status}
+            onClick={() => selectTab(status)}
           >
-            {RUN_STATUS_LABELS[t]} <Count>{data?.counts[t] ?? 0}</Count>
+            {RUN_STATUS_LABELS[status]} <Count>{data?.counts[status] ?? 0}</Count>
           </Button>
         ))}
       </div>
@@ -221,7 +131,7 @@ export function RunsPage() {
                   <Link
                     className="font-mono text-[13px]"
                     to={URLS.runs.details({ id: run.id })}
-                    onClick={(e) => e.stopPropagation()}
+                    onClick={(event) => event.stopPropagation()}
                   >
                     {run.id.slice(0, 8)}
                   </Link>

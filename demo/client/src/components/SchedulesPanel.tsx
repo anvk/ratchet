@@ -2,15 +2,13 @@ import { Fragment } from "react";
 import type { ScheduleInfo, ScheduleRef } from "@ratchet/api/types";
 import { usePauseSchedule } from "../hooks/mutations/usePauseSchedule";
 import { useResumeSchedule } from "../hooks/mutations/useResumeSchedule";
+import { CELL_CLASSES } from "../constants/table";
 import { Age } from "./Age";
 import { Button } from "./Button";
 import { ErrorMessage } from "./ErrorMessage";
 import { Panel } from "./Panel";
 import { Pill } from "./Pill";
 import { Until } from "./Until";
-
-/** Shared by every table cell. */
-const CELL_CLASSES = "border-b border-line px-3.5 py-2.25 text-left";
 
 /**
  * The workflows' schedules and when each next fires, with a button to pause or
@@ -50,7 +48,8 @@ export function SchedulesPanel({
         </thead>
         <tbody>
           {schedules.map((schedule) => {
-            const ref = { workflow: schedule.workflow, name: schedule.name };
+            // Names this schedule, for the calls that change it or show its runs.
+            const thisSchedule = { workflow: schedule.workflow, name: schedule.name };
             // A one-time schedule that has fired has no next run and nothing to pause.
             const done = schedule.cron === null && schedule.next_fire_at === null;
             const key = `${schedule.workflow}/${schedule.name}`;
@@ -70,7 +69,7 @@ export function SchedulesPanel({
                       title={
                         isSelected ? "Show all runs" : "Show only the runs this schedule started"
                       }
-                      onClick={() => onSelect(isSelected ? null : ref)}
+                      onClick={() => onSelect(isSelected ? null : thisSchedule)}
                     >
                       {schedule.name}
                     </button>
@@ -94,12 +93,12 @@ export function SchedulesPanel({
                   </td>
                   <td className={`${CELL_CLASSES} text-right`}>
                     {schedule.paused_at ? (
-                      <Button disabled={busy} onClick={() => resume.mutate(ref)}>
+                      <Button disabled={busy} onClick={() => resume.mutate(thisSchedule)}>
                         Resume
                       </Button>
                     ) : (
                       !done && (
-                        <Button disabled={busy} onClick={() => pause.mutate(ref)}>
+                        <Button disabled={busy} onClick={() => pause.mutate(thisSchedule)}>
                           Pause
                         </Button>
                       )

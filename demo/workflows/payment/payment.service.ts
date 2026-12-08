@@ -72,6 +72,21 @@ function pause({
 }
 
 /**
+ * mulberry32: a tiny, fast, seedable random number generator. Returns a
+ * function that gives the next whole number in [0, 2 ** 32) each time it is
+ * called, always the same series for the same seed.
+ */
+function randomNumbers(seed: number) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return (mixed ^ (mixed >>> 14)) >>> 0;
+  };
+}
+
+/**
  * Monte Carlo risk score: the percentage of simulated random walks that
  * breach a limit. Deliberately CPU-heavy and synchronous, so it blocks the
  * event loop while it runs.
@@ -87,18 +102,15 @@ function simulateRisk({
 }): number {
   const stepsPerPath = 250;
   const limit = limitInSigmas * Math.sqrt(stepsPerPath);
-  let state = seed >>> 0;
+  const next = randomNumbers(seed);
   let breaches = 0;
 
   for (let path = 0; path < paths; path++) {
+    // A walk that steps up or down by one, and how far from the start it ever got.
     let position = 0;
     let peak = 0;
-    for (let i = 0; i < stepsPerPath; i++) {
-      // mulberry32: a tiny, fast, seedable random number generator.
-      state = (state + 0x6d2b79f5) | 0;
-      let t = Math.imul(state ^ (state >>> 15), 1 | state);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      position += ((t ^ (t >>> 14)) >>> 0) % 2 === 0 ? 1 : -1;
+    for (let step = 0; step < stepsPerPath; step++) {
+      position += next() % 2 === 0 ? 1 : -1;
       if (Math.abs(position) > peak) peak = Math.abs(position);
     }
     if (peak >= limit) breaches++;
@@ -162,18 +174,16 @@ export async function scoreRisk({
 }) {
   await pause({ simulation, minMs: 200, maxMs: 500 });
   const forced = simulation.forceOutcome;
-  const limitInSigmas =
-    forced === "risk-declined"
-      ? 0.05
-      : forced
-        ? 2.5
-        : simulation.random({ label: "risk-limit", min: 0, max: 2 });
-  const paths =
-    simulation.timeScale === 0
-      ? 200
-      : overloaded
-        ? 8_000_000
-        : Math.round(simulation.random({ label: "paths", min: 1_000_000, max: 2_000_000 }));
+  // A limit almost every walk breaches, one almost none does, or one left to chance.
+  let limitInSigmas: number;
+  if (forced === "risk-declined") limitInSigmas = 0.05;
+  else if (forced) limitInSigmas = 2.5;
+  else limitInSigmas = simulation.random({ label: "risk-limit", min: 0, max: 2 });
+
+  let paths: number;
+  if (simulation.timeScale === 0) paths = 200;
+  else if (overloaded) paths = 8_000_000;
+  else paths = Math.round(simulation.random({ label: "paths", min: 1_000_000, max: 2_000_000 }));
   const score = simulateRisk({
     paths,
     limitInSigmas,
