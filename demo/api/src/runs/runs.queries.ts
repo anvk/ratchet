@@ -6,12 +6,21 @@ import { encodeCursor } from "./runs.schemas.ts";
 // The read side: shapes the client needs. These only ever SELECT. Every state
 // change goes through the engine, so its transactions and events stay intact.
 
+/**
+ * One page of runs, newest first, with how many runs there are of each status.
+ * With `workflow` and `schedule`, both the page and the counts are of the runs
+ * that schedule started.
+ */
 export async function listRuns({
   status,
+  workflow,
+  schedule,
   cursor,
   limit,
 }: {
   status?: WorkflowRunStatus;
+  workflow?: string;
+  schedule?: string;
   cursor?: { at: string; id: string };
   limit: number;
 }) {
@@ -61,6 +70,9 @@ export async function listRuns({
     .limit(limit + 1);
 
   if (status) query = query.where("r.status", "=", status);
+  if (workflow && schedule) {
+    query = query.where("w.name", "=", workflow).where("s.name", "=", schedule);
+  }
   if (cursor) {
     query = query.where(
       sql<boolean>`(r.created_at, r.id) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`,
@@ -71,11 +83,17 @@ export async function listRuns({
   const page = rows.slice(0, limit);
   const last = page.at(-1);
 
-  const countRows = await db
-    .selectFrom("workflow_runs")
-    .select(["status", sql<number>`count(*)::int`.as("count")])
-    .groupBy("status")
-    .execute();
+  let counts = db
+    .selectFrom("workflow_runs as r")
+    .select(["r.status", sql<number>`count(*)::int`.as("count")])
+    .groupBy("r.status");
+  if (workflow && schedule) {
+    counts = counts
+      .innerJoin("schedules as s", "s.id", "r.schedule_id")
+      .where("s.workflow", "=", workflow)
+      .where("s.name", "=", schedule);
+  }
+  const countRows = await counts.execute();
 
   return {
     runs: page.map(({ cursor_at, ...run }) => run),

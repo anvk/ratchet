@@ -27,8 +27,15 @@ const cursor = z
   })
   .pipe(z.object({ at: z.iso.datetime(), id: z.uuid() }));
 
-export const listRunsQuery = z.object({
-  status: z.enum(WORKFLOW_RUN_STATUSES).optional(),
-  cursor: cursor.optional(),
-  limit: z.coerce.number().int().min(1).max(200).default(50),
-});
+export const listRunsQuery = z
+  .object({
+    status: z.enum(WORKFLOW_RUN_STATUSES).optional(),
+    // Together they name a schedule, whose runs are the only ones listed.
+    workflow: z.string().min(1).optional(),
+    schedule: z.string().min(1).optional(),
+    cursor: cursor.optional(),
+    limit: z.coerce.number().int().min(1).max(200).default(50),
+  })
+  .refine((query) => (query.workflow === undefined) === (query.schedule === undefined), {
+    message: "Give both `workflow` and `schedule`, or neither",
+  });

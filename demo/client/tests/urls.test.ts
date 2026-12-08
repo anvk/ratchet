@@ -21,3 +21,12 @@ test("a run's page is under /runs", () => {
 test("a run's page gives the route pattern main.tsx uses", () => {
   assert.equal(URLS.runs.details({ id: ":id" }), "/runs/:id");
 });
+
+test("the runs list can be narrowed to the runs a schedule started, with or without a status", () => {
+  const schedule = { workflow: "greeting", name: "every-minute" };
+  assert.equal(URLS.runs.list({ schedule }), "/?workflow=greeting&schedule=every-minute");
+  assert.equal(
+    URLS.runs.list({ status: "failed", schedule }),
+    "/?status=failed&workflow=greeting&schedule=every-minute",
+  );
+});

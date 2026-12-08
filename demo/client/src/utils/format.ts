@@ -40,3 +40,15 @@ export function formatUntil({ at, now }: { at: string | null; now: number }) {
   if (seconds < 86400) return `in ${Math.floor(seconds / 3600)}h`;
   return `in ${Math.floor(seconds / 86400)}d`;
 }
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A moment as a day and a time to the minute, in UTC, like "7 Dec 04:00": how a schedule's ticks are written. */
+export function formatUtcMinute(at: string | null) {
+  if (!at) return "–";
+  const date = new Date(at);
+  const time = [date.getUTCHours(), date.getUTCMinutes()]
+    .map((part) => String(part).padStart(2, "0"))
+    .join(":");
+  return `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]} ${time}`;
+}
