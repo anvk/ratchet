@@ -544,6 +544,86 @@ test("update can't switch a schedule between repeating and firing once", async (
   assert.deepEqual(await scheduleRow("mg-fires-once"), once);
 });
 
+test("list returns the engine's schedules by workflow and name, with what each is set to", async () => {
+  assert.deepEqual(await engine.schedules.list(), []);
+  const at = inAnHour();
+  await engine.schedules.create({
+    workflow: WORKFLOW,
+    name: "mg-nightly",
+    cron: "0 4 * * *",
+    input: { n: 1 },
+  });
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-later", at });
+  await engine.schedules.create({
+    workflow: scheduledExclusive.name,
+    name: "mg-zz",
+    cron: "* * * * *",
+  });
+
+  const listed = await engine.schedules.list();
+
+  assert.deepEqual(
+    listed.map(({ workflow, name }) => `${workflow}/${name}`),
+    [`${WORKFLOW}/mg-later`, `${WORKFLOW}/mg-nightly`, `${scheduledExclusive.name}/mg-zz`],
+  );
+  const [later, nightly] = listed;
+  const row = await scheduleRow("mg-nightly");
+  assert.deepEqual(nightly, {
+    workflow: WORKFLOW,
+    name: "mg-nightly",
+    cron: "0 4 * * *",
+    input: { n: 1 },
+    nextFireAt: row.next_fire_at,
+    lastFiredAt: null,
+    pausedAt: null,
+    lastError: null,
+    createdAt: row.created_at,
+  });
+  assert.equal(later.cron, null);
+  assert.deepEqual(later.nextFireAt, at);
+  assert.deepEqual(later.input, {});
+});
+
+test("list shows a schedule that is paused, has fired, or failed its last try", async () => {
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-a-paused", cron: "* * * * *" });
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-b-fired", cron: "* * * * *" });
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-c-broken", cron: "* * * * *" });
+  await engine.schedules.pause({ workflow: WORKFLOW, name: "mg-a-paused" });
+  await makeDue("mg-b-fired", 3);
+  await makeDue("mg-c-broken", 2);
+  await fireWith("mg-c-broken");
+
+  const [paused, fired, broken] = await engine.schedules.list();
+
+  assert.ok(paused.pausedAt instanceof Date);
+  assert.ok(fired.lastFiredAt instanceof Date);
+  assert.equal(fired.lastError, null);
+  assert.equal(broken.lastError, "no account");
+  assert.equal(broken.lastFiredAt, null);
+  const [run] = await runsOf("mg-b-fired");
+  await waitForFinish([run.id]);
+});
+
+test("list leaves out schedules of workflows the engine doesn't have", async () => {
+  await engine.schedules.create({ workflow: WORKFLOW, name: "mg-mine", cron: "* * * * *" });
+  await engine.schedules.create({
+    workflow: scheduledExclusive.name,
+    name: "mg-theirs",
+    cron: "* * * * *",
+  });
+  const narrow = createWorkflowEngine({
+    workflows: [scheduled],
+    store: { ...store, close: async () => {} },
+    messageBroker,
+    settings: { timeoutMs: 60_000 },
+  });
+
+  assert.deepEqual(
+    (await narrow.schedules.list()).map((schedule) => schedule.name),
+    ["mg-mine"],
+  );
+});
+
 /** Fires like `fire`, except that working out a run for the schedule named `failing` throws. */
 const fireWith = (failing: string, asked: string[] = []) =>
   store.fireDueSchedules({

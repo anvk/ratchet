@@ -164,6 +164,7 @@ export function createWorkflowEngine({
   }
 
   const schedules: WorkflowEngine["schedules"] = {
+    list: () => store.listSchedules({ workflows }),
     async create({ workflow, name, cron, at, input }) {
       assertScheduleTarget({ workflow, name });
       if ((cron === undefined) === (at === undefined)) {

@@ -474,6 +474,8 @@ It starts one run at that moment, and its row stays afterwards with nothing left
 | `engine.schedules.resume` | Lets it fire again                                    | there's no such schedule, or it isn't paused                    |
 | `engine.schedules.delete` | Removes it. The runs it started stay, and keep its id | there's no such schedule                                        |
 
+A sixth method only reads. **`engine.schedules.list()`** returns the schedules of the engine's workflows, ordered by workflow and name: each one's cron and input, when it fires next, when it last fired, since when it has been paused, and the error of its last try if that failed.
+
 `false` means the call didn't apply and nothing changed, as with `cancelRun` (section 13). A request that could never be right throws instead: a workflow the engine doesn't have, a cron that can't be read, both a `cron` and an `at`.
 
 Because it's a row, a schedule survives restarts, and deploying a new version of its workflow doesn't touch it. It also means a new database has no schedules until something creates them. Creating the same schedule at every startup is safe: the second time, the name is taken and the call returns `false`.
@@ -779,15 +781,16 @@ interface WorkflowStore {
   deleteFinishedRuns(...)
   redriveRun(...)     cancelRun(...)
   sendSignal(...)
-  createSchedule(...) updateSchedule(...)
-  deleteSchedule(...) setSchedulePaused(...)
+  listSchedules(...)  createSchedule(...)
+  updateSchedule(...) deleteSchedule(...)
+  setSchedulePaused(...)
   fireDueSchedules(...)
   relayMessages(...)
   close()
 }
 ```
 
-`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same nineteen methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
+`createPostgresStore()` is one implementation of it. You could write a file-based or SQLite store with the same twenty methods, and the engine and workers wouldn't change. The shutdown tests already do this with a fake in-memory store.
 
 The store has rows but not your code, so the methods that advance a run are handed a function that replays it. The store decides nothing about what a run does next: it locks the run, asks, and saves the answer.
 
