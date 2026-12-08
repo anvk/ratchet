@@ -1,13 +1,15 @@
-import { sql } from "kysely";
-import { db, type Tx } from "./db/index.ts";
+import { sql, type ExpressionBuilder } from "kysely";
+import { db, type DB, type Tx } from "./db/index.ts";
 import { nextFireAfter } from "../../workflowEngine.cron.ts";
 import { InvalidScheduleError } from "../../workflowEngine.errors.ts";
-import { canRedrive, retryDelayMs } from "../../workflowEngine.utils.ts";
-import type { FailureReason } from "../../workflowEngine.constants.ts";
+import { canRedrive, errorMessage, retryDelayMs } from "../../workflowEngine.utils.ts";
+import type { FailureReason, StepKind, StepRunStatus } from "../../workflowEngine.constants.ts";
 import type {
   AdvanceRun,
+  Asked,
   Claim,
   ClaimOrder,
+  Decision,
   EngineMessage,
   EventFields,
   FinalFailure,
@@ -48,6 +50,29 @@ async function emit({
 
 /** A timestamp this many milliseconds from now, by the database's clock. */
 const fromNow = (ms: number) => sql<Date>`now() + (${ms}::bigint * interval '1 millisecond')`;
+
+/** The names of these workflows, for finding rows that belong to any version of them. */
+const namesOf = (workflows: WorkflowDefinition[]) => workflows.map((workflow) => workflow.name);
+
+/**
+ * Sorts rows into the order their workflow asked for them. An UPDATE hands
+ * back the rows it changed in no particular order.
+ */
+const byPosition = (a: { position: number }, b: { position: number }) => a.position - b.position;
+
+/**
+ * Matches the step a claim is for, while that claim still owns it: still
+ * running, for the same worker, on the same attempt. It no longer does once
+ * the step's lease expired and it was made ready again, or its run finished
+ * without it.
+ */
+const ownedBy = (claim: Claim) => (eb: ExpressionBuilder<DB, "step_runs">) =>
+  eb.and([
+    eb("id", "=", claim.stepRunId),
+    eb("status", "=", "running"),
+    eb("worker_id", "=", claim.workerId),
+    eb("attempt", "=", claim.attempt),
+  ]);
 
 /**
  * Saves a `work_ready` message: there is something for a worker to do, a run
@@ -317,8 +342,40 @@ async function insertRun({
 }
 
 /**
+ * How one saved row looks to the workflow's code. Undefined for a row the code
+ * is told nothing about: one that was skipped.
+ */
+function toSaved(row: {
+  kind: StepKind;
+  status: StepRunStatus;
+  output: unknown;
+  error: string | null;
+  failure_reason: FailureReason | null;
+}): SavedStep | undefined {
+  if (row.kind === "sleep") {
+    if (row.status === "sleeping") return { status: "sleeping" };
+    if (row.status === "succeeded") return { status: "slept" };
+    return undefined;
+  }
+  if (row.kind === "wait") {
+    if (row.status === "waiting") return { status: "waiting" };
+    if (row.status === "timed_out") return { status: "timed_out" };
+    if (row.status === "succeeded") return { status: "received", payload: row.output };
+    return undefined;
+  }
+  if (row.status === "succeeded") return { status: "succeeded", output: row.output };
+  if (row.status === "failed") {
+    return { status: "failed", reason: row.failure_reason!, error: row.error ?? "" };
+  }
+  // The code can't tell a step that is waiting for a worker from one a worker is running.
+  if (row.status === "ready" || row.status === "running") return { status: "open" };
+  return undefined;
+}
+
+/**
  * What a run has saved about its steps, sleeps and waits, by name, as its
- * workflow's code is handed it. A step that is ready or running is `open`.
+ * workflow's code is handed it, and the position of the last thing it asked
+ * for (-1 if it has asked for nothing).
  */
 async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
   const rows = await trx
@@ -329,24 +386,10 @@ async function savedSteps({ trx, runId }: { trx: Tx; runId: string }) {
     .execute();
   const saved: Record<string, SavedStep> = {};
   for (const row of rows) {
-    if (row.kind === "sleep") {
-      if (row.status === "sleeping") saved[row.name] = { status: "sleeping" };
-      else if (row.status === "succeeded") saved[row.name] = { status: "slept" };
-    } else if (row.kind === "wait") {
-      if (row.status === "waiting") saved[row.name] = { status: "waiting" };
-      else if (row.status === "timed_out") saved[row.name] = { status: "timed_out" };
-      else if (row.status === "succeeded") {
-        saved[row.name] = { status: "received", payload: row.output };
-      }
-    } else if (row.status === "succeeded") {
-      saved[row.name] = { status: "succeeded", output: row.output };
-    } else if (row.status === "failed") {
-      saved[row.name] = { status: "failed", reason: row.failure_reason!, error: row.error ?? "" };
-    } else if (row.status === "ready" || row.status === "running") {
-      saved[row.name] = { status: "open" };
-    }
+    const step = toSaved(row);
+    if (step) saved[row.name] = step;
   }
-  return { rows, saved };
+  return { saved, lastPosition: rows.at(-1)?.position ?? -1 };
 }
 
 /**
@@ -457,11 +500,7 @@ async function claimStep({
   });
 }
 
-/**
- * Finishes a step, but only if this worker's attempt still owns it. It doesn't
- * if the step's lease expired and it was made ready again, or if its run
- * finished without it, which skipped it.
- */
+/** Finishes a step, but only if this worker's attempt still owns it. See ownedBy. */
 async function finishOwnedStep({
   trx,
   claim,
@@ -487,10 +526,7 @@ async function finishOwnedStep({
       finished_at: sql<Date>`now()`,
       lease_expires_at: null,
     })
-    .where("id", "=", claim.stepRunId)
-    .where("status", "=", "running")
-    .where("worker_id", "=", claim.workerId)
-    .where("attempt", "=", claim.attempt)
+    .where(ownedBy(claim))
     .executeTakeFirst();
   return result.numUpdatedRows === 1n;
 }
@@ -552,7 +588,7 @@ async function stopUnfinishedSteps({
     .where("status", "in", ["ready", "running", "sleeping", "waiting"])
     .returning(["name", "kind", "position", "status", "attempt", "worker_id"])
     .execute();
-  steps.sort((a, b) => a.position - b.position);
+  steps.sort(byPosition);
   for (const step of steps) {
     if (step.status === "skipped") {
       await emit({ trx, runId, type: `${step.kind}_skipped`, stepName: step.name });
@@ -593,7 +629,7 @@ async function endSleepsAndWaits({ trx, runId }: { trx: Tx; runId: string }) {
     .where("ready_at", "<=", sql<Date>`now()`)
     .returning(["name", "position"])
     .execute();
-  slept.sort((a, b) => a.position - b.position);
+  slept.sort(byPosition);
   for (const sleep of slept) {
     await emit({ trx, runId, type: "sleep_finished", stepName: sleep.name });
   }
@@ -640,7 +676,7 @@ async function endSleepsAndWaits({ trx, runId }: { trx: Tx; runId: string }) {
     .where("ready_at", "<=", sql<Date>`now()`)
     .returning(["name", "position"])
     .execute();
-  timedOut.sort((a, b) => a.position - b.position);
+  timedOut.sort(byPosition);
   for (const wait of timedOut) {
     await emit({ trx, runId, type: "wait_timed_out", stepName: wait.name });
   }
@@ -656,116 +692,47 @@ async function giveUpSlot({ trx, key }: { trx: Tx; key: string | null }) {
   await admitWaitingRuns({ trx, key });
 }
 
+/** A step an advance has just made ready, which a worker can claim. */
+interface ReadiedStep {
+  id: string;
+  name: string;
+}
+
 /**
- * Advances a run: hands everything it has saved to its workflow's code, and
- * acts on what the code does. Returns the steps it made claimable, in the order
- * the code asked for them. Call it with the run locked.
+ * Saves what a run's code asked for and the run doesn't have yet, in the order
+ * it asked, after `lastPosition`. Returns the steps, which are now ready to be
+ * claimed. Call it with the run locked.
  *
- * - The code is waiting for steps, sleeps or signals: each step it asked for
- *   that the run doesn't have becomes a ready step, with the settings it was
- *   asked for with. Each new sleep is saved with the moment it is over, and
- *   each new wait with the moment it times out, with a message held back
- *   until then. The run is left marked for the first of those
- *   moments, or for now if a signal is already saved for one of its waits.
- * - The code returned: the run succeeds, with what it returned as its output.
- * - The code threw, or broke a rule replaying depends on: the run fails, for
- *   the reason the decision gives.
- *
- * A run lasts exactly as long as its code. When it finishes either way, every
- * step that hasn't finished is stopped, and if the run is in a concurrency
- * group, its slot goes to the group's oldest waiting run.
- *
- * Before the code runs, the run's sleeps and waits that are over are ended:
- * see endSleepsAndWaits.
- *
- * A run that has already finished is left alone.
+ * A step is saved ready, with the settings it was asked for with. A sleep is
+ * saved with the moment it is over, and a wait with the moment it gives up.
+ * Neither has anything to claim. Each saves a message held back until its
+ * moment, when there is a run to advance.
  */
-async function applyAdvance({
+async function saveAsked({
   trx,
   runId,
-  advance,
+  asked,
+  lastPosition,
 }: {
   trx: Tx;
   runId: string;
-  advance: AdvanceRun;
-}): Promise<{ id: string; name: string }[]> {
-  const run = await trx
-    .selectFrom("workflow_runs as r")
-    .innerJoin("workflows as w", "w.id", "r.workflow_id")
-    .select(["r.status", "r.input", "r.finished_at", "r.concurrency_key", "w.name as workflow"])
-    .where("r.id", "=", runId)
-    .executeTakeFirstOrThrow();
-  if (run.finished_at !== null) return [];
+  asked: Asked[];
+  lastPosition: number;
+}): Promise<ReadiedStep[]> {
+  const readied: ReadiedStep[] = [];
+  let position = lastPosition;
+  for (const ask of asked) {
+    position++;
+    const { name } = ask;
 
-  await endSleepsAndWaits({ trx, runId });
-  const { rows, saved } = await savedSteps({ trx, runId });
-  const decision = await advance({ workflow: run.workflow, runId, input: run.input, steps: saved });
-
-  await trx
-    .updateTable("workflow_runs")
-    .set({
-      advance_at: null,
-      // A run starts the first time its code runs, and again after a redrive.
-      ...(run.status === "queued"
-        ? { status: "running", started_at: sql<Date>`coalesce(started_at, now())` }
-        : {}),
-    })
-    .where("id", "=", runId)
-    .execute();
-  if (run.status === "queued") await emit({ trx, runId, type: "run_started" });
-
-  if (decision.kind === "parked") {
-    let position = rows.reduce((highest, row) => Math.max(highest, row.position), -1);
-    const readied: { id: string; name: string }[] = [];
-    for (const asked of decision.requested) {
-      if (asked.kind === "sleep") {
-        await trx
-          .insertInto("step_runs")
-          .values({
-            run_id: runId,
-            name: asked.name,
-            kind: "sleep",
-            position: ++position,
-            status: "sleeping",
-            ready_at: fromNow(asked.ms),
-          })
-          .execute();
-        await emit({
-          trx,
-          runId,
-          type: "sleep_started",
-          stepName: asked.name,
-          detail: { ms: asked.ms },
-        });
-        // Held back until the sleep is over, when there is a run to advance.
-        await announceWork({ trx, inMs: asked.ms });
-        continue;
-      }
-      if (asked.kind === "wait") {
-        const { name, timeoutMs } = asked;
-        await trx
-          .insertInto("step_runs")
-          .values({
-            run_id: runId,
-            name,
-            kind: "wait",
-            position: ++position,
-            status: "waiting",
-            ready_at: fromNow(timeoutMs),
-          })
-          .execute();
-        await emit({ trx, runId, type: "wait_started", stepName: name, detail: { timeoutMs } });
-        // Held back until the time limit, when there is a run to advance.
-        await announceWork({ trx, inMs: timeoutMs });
-        continue;
-      }
-      const { name, options } = asked;
+    if (ask.kind === "step") {
+      const { options } = ask;
       const step = await trx
         .insertInto("step_runs")
         .values({
           run_id: runId,
           name,
-          position: ++position,
+          position,
           lease_ms: options.leaseMs ?? null,
           max_attempts: options.maxAttempts ?? null,
           backoff_ms: options.backoffMs ?? null,
@@ -775,40 +742,88 @@ async function applyAdvance({
         .executeTakeFirstOrThrow();
       await emit({ trx, runId, type: "step_ready", stepName: name });
       readied.push({ id: step.id, name });
+      continue;
     }
-    // A signal sent before its wait was asked for is already saved. The code
-    // has to run once more to be handed it.
-    const early = await trx
-      .selectFrom("step_runs as sr")
-      .innerJoin("signals as s", (join) =>
-        join.onRef("s.run_id", "=", "sr.run_id").onRef("s.name", "=", "sr.name"),
-      )
-      .select("sr.id")
-      .where("sr.run_id", "=", runId)
-      .where("sr.status", "=", "waiting")
-      .limit(1)
-      .executeTakeFirst();
-    if (early) {
-      await markForAdvance({ trx, runId });
-      return readied;
-    }
-    // Otherwise the run is next due when the first of its sleeps is over or
-    // its waits times out, whatever its steps do meanwhile: a step that
-    // finishes advances the run itself.
-    await trx
-      .updateTable("workflow_runs")
-      .set((eb) => ({
-        advance_at: eb
-          .selectFrom("step_runs")
-          .select((sb) => sb.fn.min("ready_at").as("first"))
-          .where("run_id", "=", runId)
-          .where("status", "in", ["sleeping", "waiting"]),
-      }))
-      .where("id", "=", runId)
-      .execute();
-    return readied;
-  }
 
+    // How long until the sleep is over, or the wait gives up.
+    const ms = ask.kind === "sleep" ? ask.ms : ask.timeoutMs;
+    await trx
+      .insertInto("step_runs")
+      .values({
+        run_id: runId,
+        name,
+        kind: ask.kind,
+        position,
+        status: ask.kind === "sleep" ? "sleeping" : "waiting",
+        ready_at: fromNow(ms),
+      })
+      .execute();
+    await emit({
+      trx,
+      runId,
+      type: `${ask.kind}_started`,
+      stepName: name,
+      detail: ask.kind === "sleep" ? { ms } : { timeoutMs: ms },
+    });
+    await announceWork({ trx, inMs: ms });
+  }
+  return readied;
+}
+
+/**
+ * Marks a run whose code is waiting for when it next needs advancing without
+ * a step finishing, if it does. Call it with the run locked.
+ *
+ * - A signal sent before its wait was asked for is already saved, and the code
+ *   has to run once more to be handed it: the run is marked for now.
+ * - Otherwise the run is marked for the moment the first of its sleeps is
+ *   over or its waits gives up. With neither, it isn't marked at all.
+ *
+ * Whatever its steps do meanwhile doesn't change that: a step that finishes
+ * advances the run itself.
+ */
+async function markForNextWake({ trx, runId }: { trx: Tx; runId: string }) {
+  const earlySignal = await trx
+    .selectFrom("step_runs as sr")
+    .innerJoin("signals as s", (join) =>
+      join.onRef("s.run_id", "=", "sr.run_id").onRef("s.name", "=", "sr.name"),
+    )
+    .select("sr.id")
+    .where("sr.run_id", "=", runId)
+    .where("sr.status", "=", "waiting")
+    .limit(1)
+    .executeTakeFirst();
+  if (earlySignal) return markForAdvance({ trx, runId });
+
+  await trx
+    .updateTable("workflow_runs")
+    .set((eb) => ({
+      advance_at: eb
+        .selectFrom("step_runs")
+        .select((sb) => sb.fn.min("ready_at").as("first"))
+        .where("run_id", "=", runId)
+        .where("status", "in", ["sleeping", "waiting"]),
+    }))
+    .where("id", "=", runId)
+    .execute();
+}
+
+/**
+ * Ends a run whose code returned or failed: stops every step that hasn't
+ * finished, saves the run as succeeded with its output or failed with its
+ * reason, and hands its group's slot on. Call it with the run locked.
+ */
+async function finishRun({
+  trx,
+  runId,
+  decision,
+  concurrencyKey,
+}: {
+  trx: Tx;
+  runId: string;
+  decision: Exclude<Decision, { kind: "parked" }>;
+  concurrencyKey: string | null;
+}) {
   await stopUnfinishedSteps({ trx, runId, error: "Its run finished without it" });
   if (decision.kind === "completed") {
     await trx
@@ -840,8 +855,65 @@ async function applyAdvance({
       detail: { step: decision.step, error: decision.error, failureReason: decision.reason },
     });
   }
-  await giveUpSlot({ trx, key: run.concurrency_key });
-  return [];
+  await giveUpSlot({ trx, key: concurrencyKey });
+}
+
+/**
+ * Advances a run: hands everything it has saved to its workflow's code, and
+ * acts on what the code does. Returns the steps it made claimable, in the order
+ * the code asked for them. Call it with the run locked.
+ *
+ * 1. The run's sleeps and waits that are over are ended: see endSleepsAndWaits.
+ * 2. The code is run against what the run has saved.
+ * 3. If the code is waiting for steps, sleeps or signals, what it asked for is
+ *    saved (see saveAsked) and the run is marked for when it next needs
+ *    advancing (see markForNextWake).
+ * 4. If the code returned, threw, or broke a rule replaying depends on, the
+ *    run finishes: see finishRun. A run lasts exactly as long as its code.
+ *
+ * A run that has already finished is left alone.
+ */
+async function applyAdvance({
+  trx,
+  runId,
+  advance,
+}: {
+  trx: Tx;
+  runId: string;
+  advance: AdvanceRun;
+}): Promise<ReadiedStep[]> {
+  const run = await trx
+    .selectFrom("workflow_runs as r")
+    .innerJoin("workflows as w", "w.id", "r.workflow_id")
+    .select(["r.status", "r.input", "r.finished_at", "r.concurrency_key", "w.name as workflow"])
+    .where("r.id", "=", runId)
+    .executeTakeFirstOrThrow();
+  if (run.finished_at !== null) return [];
+
+  await endSleepsAndWaits({ trx, runId });
+  const { saved, lastPosition } = await savedSteps({ trx, runId });
+  const decision = await advance({ workflow: run.workflow, runId, input: run.input, steps: saved });
+
+  await trx
+    .updateTable("workflow_runs")
+    .set({
+      advance_at: null,
+      // A run starts the first time its code runs, and again after a redrive.
+      ...(run.status === "queued"
+        ? { status: "running", started_at: sql<Date>`coalesce(started_at, now())` }
+        : {}),
+    })
+    .where("id", "=", runId)
+    .execute();
+  if (run.status === "queued") await emit({ trx, runId, type: "run_started" });
+
+  if (decision.kind !== "parked") {
+    await finishRun({ trx, runId, decision, concurrencyKey: run.concurrency_key });
+    return [];
+  }
+  const readied = await saveAsked({ trx, runId, asked: decision.requested, lastPosition });
+  await markForNextWake({ trx, runId });
+  return readied;
 }
 
 /**
@@ -1003,7 +1075,6 @@ async function failStep({
         backoffMs: policy.backoffMs,
         maxBackoffMs: defaults.maxBackoffMs,
       });
-      // The same ownership check as finishOwnedStep, since the step stays open.
       const result = await trx
         .updateTable("step_runs")
         .set({
@@ -1014,10 +1085,7 @@ async function failStep({
           started_at: null,
           lease_expires_at: null,
         })
-        .where("id", "=", claim.stepRunId)
-        .where("status", "=", "running")
-        .where("worker_id", "=", claim.workerId)
-        .where("attempt", "=", claim.attempt)
+        .where(ownedBy(claim))
         .executeTakeFirst();
       if (result.numUpdatedRows !== 1n) {
         return { recorded: false, retryInMs: null, failureReason: null };
@@ -1060,90 +1128,52 @@ async function extendLease(claim: Claim): Promise<boolean> {
   const result = await db
     .updateTable("step_runs")
     .set({ lease_expires_at: fromNow(claim.leaseMs) })
-    .where("id", "=", claim.stepRunId)
-    .where("status", "=", "running")
-    .where("worker_id", "=", claim.workerId)
-    .where("attempt", "=", claim.attempt)
+    .where(ownedBy(claim))
     .executeTakeFirst();
   return result.numUpdatedRows === 1n;
 }
 
 /**
- * Makes running steps whose lease has expired ready again, or fails them for
- * good if they have no attempts left and marks their run to be advanced.
- * Returns how many it handled. The attempt stays as it is, so the next claim
- * bumps it and the old worker's late result no longer matches.
+ * Takes one running step whose lease looked expired away from its worker, in a
+ * transaction of its own that locks the run before the step, like every other
+ * change. Returns false, changing nothing, if the lease is no longer expired:
+ * its worker finished or renewed it since, or another orchestrator swept it.
  *
- * Expired steps are found without locking, then handled one by one, each in its
- * own transaction that locks the run before the step, like every other change.
- * Several orchestrators can sweep at once: whoever comes second finds the step
- * no longer expired and leaves it.
+ * The step becomes ready again, or fails for good with `lost_worker` if it has
+ * no attempts left. Its attempt stays as it is, so the next claim bumps it and
+ * the old worker's late result no longer matches.
  */
-async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Promise<number> {
-  const expired = await db
-    .selectFrom("step_runs")
-    .select(["id", "run_id"])
-    .where("status", "=", "running")
-    .where("lease_expires_at", "<", sql<Date>`now()`)
-    .limit(100)
-    .execute();
+async function sweepStep({
+  stepRunId,
+  runId,
+  defaults,
+}: {
+  stepRunId: string;
+  runId: string;
+  defaults: StepDefaults;
+}): Promise<boolean> {
+  return db.transaction().execute(async (trx) => {
+    await lockRun({ trx, runId });
+    const step = await trx
+      .selectFrom("step_runs")
+      .select(["name", "attempt", "worker_id"])
+      .where("id", "=", stepRunId)
+      .where("status", "=", "running")
+      .where("lease_expires_at", "<", sql<Date>`now()`)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!step) return false;
 
-  let swept = 0;
-  for (const candidate of expired) {
-    const handled = await db.transaction().execute(async (trx) => {
-      await lockRun({ trx, runId: candidate.run_id });
-      // Checked again under the lock: its worker may have finished or renewed
-      // it since, or another orchestrator may have swept it.
-      const step = await trx
-        .selectFrom("step_runs")
-        .select(["id", "run_id", "name", "attempt", "worker_id"])
-        .where("id", "=", candidate.id)
-        .where("status", "=", "running")
-        .where("lease_expires_at", "<", sql<Date>`now()`)
-        .forUpdate()
-        .executeTakeFirst();
-      if (!step) return false;
+    const lostBy = {
+      stepName: step.name,
+      attempt: step.attempt,
+      workerId: step.worker_id ?? undefined,
+    };
+    await emit({ trx, runId, type: "step_lease_expired", ...lostBy });
 
-      const workerId = step.worker_id ?? undefined;
-      await emit({
-        trx,
-        runId: step.run_id,
-        type: "step_lease_expired",
-        stepName: step.name,
-        attempt: step.attempt,
-        workerId,
-      });
-
-      // The step is locked, so it exists.
-      const { maxAttempts } = (await retryPolicy({ trx, stepRunId: step.id, defaults }))!;
-      if (step.attempt >= maxAttempts) {
-        // A step that keeps losing its worker (crashing it, say) stops here.
-        const error = `Lost its worker on attempt ${step.attempt} of ${maxAttempts}`;
-        await trx
-          .updateTable("step_runs")
-          .set({
-            status: "failed",
-            error,
-            failure_reason: "lost_worker",
-            finished_at: sql<Date>`now()`,
-            lease_expires_at: null,
-          })
-          .where("id", "=", step.id)
-          .execute();
-        await emit({
-          trx,
-          runId: step.run_id,
-          type: "step_failed",
-          stepName: step.name,
-          attempt: step.attempt,
-          workerId,
-          detail: { error, failureReason: "lost_worker" },
-        });
-        // The run's code has to be told, and this process may not have it.
-        await markForAdvance({ trx, runId: step.run_id });
-        return true;
-      }
-
+    // The step is locked, so it exists.
+    const { maxAttempts } = (await retryPolicy({ trx, stepRunId, defaults }))!;
+    if (step.attempt < maxAttempts) {
       await trx
         .updateTable("step_runs")
         .set({
@@ -1153,13 +1183,63 @@ async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Pro
           started_at: null,
           lease_expires_at: null,
         })
-        .where("id", "=", step.id)
+        .where("id", "=", stepRunId)
         .execute();
-      await emit({ trx, runId: step.run_id, type: "step_ready", stepName: step.name });
+      await emit({ trx, runId, type: "step_ready", stepName: step.name });
       await announceWork({ trx });
       return true;
+    }
+
+    // A step that keeps losing its worker (crashing it, say) stops here.
+    const error = `Lost its worker on attempt ${step.attempt} of ${maxAttempts}`;
+    await trx
+      .updateTable("step_runs")
+      .set({
+        status: "failed",
+        error,
+        failure_reason: "lost_worker",
+        finished_at: sql<Date>`now()`,
+        lease_expires_at: null,
+      })
+      .where("id", "=", stepRunId)
+      .execute();
+    await emit({
+      trx,
+      runId,
+      type: "step_failed",
+      ...lostBy,
+      detail: { error, failureReason: "lost_worker" },
     });
-    if (handled) swept++;
+    // The run's code has to be told, and this process may not have it.
+    await markForAdvance({ trx, runId });
+    return true;
+  });
+}
+
+/** The most expired leases one sweepExpiredLeases call handles. The rest wait for the next call. */
+const MAX_SWEEPS_PER_CALL = 100;
+
+/**
+ * Makes running steps whose lease has expired ready again, or fails them for
+ * good if they have no attempts left and marks their run to be advanced.
+ * Returns how many it handled.
+ *
+ * Expired steps are found without locking, then handled one by one: see
+ * sweepStep. Several orchestrators can sweep at once: whoever comes second
+ * finds the step no longer expired and leaves it.
+ */
+async function sweepExpiredLeases({ defaults }: { defaults: StepDefaults }): Promise<number> {
+  const expired = await db
+    .selectFrom("step_runs")
+    .select(["id", "run_id"])
+    .where("status", "=", "running")
+    .where("lease_expires_at", "<", sql<Date>`now()`)
+    .limit(MAX_SWEEPS_PER_CALL)
+    .execute();
+
+  let swept = 0;
+  for (const step of expired) {
+    if (await sweepStep({ stepRunId: step.id, runId: step.run_id, defaults })) swept++;
   }
   return swept;
 }
@@ -1321,7 +1401,6 @@ async function deleteFinishedRuns({
   retentionMs: number;
 }): Promise<number> {
   if (workflows.length === 0) return 0;
-  const names = workflows.map((workflow) => workflow.name);
 
   const deleted = await db
     .deleteFrom("workflow_runs")
@@ -1332,8 +1411,8 @@ async function deleteFinishedRuns({
         .selectFrom("workflow_runs as r")
         .innerJoin("workflows as w", "w.id", "r.workflow_id")
         .select("r.id")
-        .where("w.name", "in", names)
-        .where("r.finished_at", "<", sql<Date>`now() - ${retentionMs} * interval '1 millisecond'`)
+        .where("w.name", "in", namesOf(workflows))
+        .where("r.finished_at", "<", fromNow(-retentionMs))
         .orderBy("r.finished_at")
         .limit(MAX_DELETES_PER_CALL)
         .forUpdate("r")
@@ -1373,11 +1452,7 @@ async function listSchedules({
       "last_error as lastError",
       "created_at as createdAt",
     ])
-    .where(
-      "workflow",
-      "in",
-      workflows.map((workflow) => workflow.name),
-    )
+    .where("workflow", "in", namesOf(workflows))
     .orderBy("workflow")
     .orderBy("name")
     .execute();
@@ -1603,7 +1678,6 @@ async function fireDueSchedules({
   scheduledRunFor: (schedule: ScheduleName & { input: unknown }) => ScheduledRun;
 }): Promise<number> {
   if (workflows.length === 0) return 0;
-  const names = workflows.map((workflow) => workflow.name);
 
   let started = 0;
   /** The ids of schedules that failed in this call. They stay due, so the search has to pass them over. */
@@ -1621,7 +1695,7 @@ async function fireDueSchedules({
           "next_fire_at",
           sql<Date>`now()`.as("now"),
         ])
-        .where("workflow", "in", names)
+        .where("workflow", "in", namesOf(workflows))
         .where("paused_at", "is", null)
         .where("next_fire_at", "<=", sql<Date>`now()`)
         .$if(failed.length > 0, (query) => query.where("id", "not in", failed))
@@ -1654,7 +1728,7 @@ async function fireDueSchedules({
         } catch (err) {
           await trx
             .updateTable("schedules")
-            .set({ last_error: err instanceof Error ? err.message : String(err) })
+            .set({ last_error: errorMessage(err) })
             .where("id", "=", due.id)
             .execute();
           failed.push(due.id);

@@ -13,7 +13,7 @@ import type {
   WorkflowEngineSettings,
   WorkflowStore,
 } from "./workflowEngine.types.ts";
-import { stepDefaults } from "./workflowEngine.utils.ts";
+import { errorMessage, stepDefaults } from "./workflowEngine.utils.ts";
 
 /**
  * Renews a claim's lease every third of it, until stopped. If a renewal finds
@@ -151,7 +151,7 @@ async function executeStep({
     output = await Promise.race([attempt, expired]);
   } catch (err) {
     stopWatching();
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     const { recorded, retryInMs, failureReason } = await store.failStep({
       claim,
       error: message,
@@ -297,7 +297,7 @@ export async function runWorker({
         });
       }
     } catch (err) {
-      console.error(`[${workerId}] loop error:`, err instanceof Error ? err.message : err);
+      console.error(`[${workerId}] loop error:`, errorMessage(err));
       await wait(errorBackoffMs);
     }
   }
