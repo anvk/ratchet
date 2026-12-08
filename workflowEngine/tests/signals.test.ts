@@ -163,7 +163,7 @@ test("a run that asks for a signal is saved as waiting, marked for its time limi
   // One message, held back until the limit, which is also the run's mark.
   const { rows: saved } = await sql<{ type: string; atLimit: boolean; marked: boolean }>`
     SELECT o.type, o.available_at = sr.ready_at AS "atLimit", r.advance_at = sr.ready_at AS marked
-    FROM outbox o, step_runs sr JOIN workflow_runs r ON r.id = sr.run_id
+    FROM ratchet.outbox o, ratchet.step_runs sr JOIN ratchet.workflow_runs r ON r.id = sr.run_id
     WHERE sr.run_id = ${runId} AND sr.name = 'approved'
   `.execute(db);
   assert.deepEqual(saved, [{ type: "work_ready", atLimit: true, marked: true }]);

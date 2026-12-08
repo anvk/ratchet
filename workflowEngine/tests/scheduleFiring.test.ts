@@ -397,7 +397,7 @@ test("a due schedule whose row is locked is skipped, not waited for", async () =
   await holder.connect();
   try {
     await holder.query("BEGIN");
-    await holder.query("SELECT id FROM schedules WHERE id = $1 FOR UPDATE", [id]);
+    await holder.query("SELECT id FROM ratchet.schedules WHERE id = $1 FOR UPDATE", [id]);
 
     let timer: NodeJS.Timeout | undefined;
     const timedOut = new Promise<never>((_, reject) => {

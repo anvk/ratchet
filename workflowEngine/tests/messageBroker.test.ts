@@ -126,7 +126,7 @@ test("a waiting worker retries a step once its backoff is over, and not before",
 
     const { rows } = await sql<{ waited: number }>`
       SELECT round(extract(epoch from max(at) - min(at)) * 1000)::int AS waited
-      FROM events WHERE run_id = ${runId} AND type = 'step_claimed'
+      FROM ratchet.events WHERE run_id = ${runId} AND type = 'step_claimed'
     `.execute(db);
     assert.equal(attempts, 2);
     assert.ok(rows[0].waited >= 150, `the retry came after ${rows[0].waited}ms`);

@@ -124,7 +124,7 @@ async function passTime(runId: string, name: string) {
   await db
     .updateTable("workflow_runs")
     .set({
-      advance_at: sql<Date>`(SELECT min(ready_at) FROM step_runs WHERE run_id = ${runId} AND status = 'sleeping')`,
+      advance_at: sql<Date>`(SELECT min(ready_at) FROM ratchet.step_runs WHERE run_id = ${runId} AND status = 'sleeping')`,
     })
     .where("id", "=", runId)
     .execute();
@@ -152,8 +152,8 @@ test("a run that asks for a sleep is saved as sleeping, and marked for when the 
 
   const { rows: same } = await sql<{ same: boolean }>`
     SELECT r.advance_at = sr.ready_at AS same
-    FROM workflow_runs r
-    JOIN step_runs sr ON sr.run_id = r.id AND sr.name = 'pause'
+    FROM ratchet.workflow_runs r
+    JOIN ratchet.step_runs sr ON sr.run_id = r.id AND sr.name = 'pause'
     WHERE r.id = ${runId}
   `.execute(db);
   assert.equal(same[0].same, true, "the run is due at the moment the sleep is over");
@@ -169,7 +169,7 @@ test("a sleep saves one message, held back until the moment the sleep is over", 
 
   const { rows: saved } = await sql<{ type: string; atWake: boolean }>`
     SELECT o.type, o.available_at = sr.ready_at AS "atWake"
-    FROM outbox o, step_runs sr
+    FROM ratchet.outbox o, ratchet.step_runs sr
     WHERE sr.run_id = ${runId} AND sr.name = 'pause'
   `.execute(db);
   assert.deepEqual(saved, [{ type: "work_ready", atWake: true }]);
@@ -335,7 +335,7 @@ test("a worker carries a run through a sleep, and not before its time", async ()
     await waitForFinish([runId], 3000);
     const { rows: gap } = await sql<{ ms: number }>`
       SELECT round(extract(epoch from after.at - before.at) * 1000)::int AS ms
-      FROM events before, events after
+      FROM ratchet.events before, ratchet.events after
       WHERE before.run_id = ${runId} AND after.run_id = ${runId}
         AND before.type = 'sleep_started' AND after.type = 'step_claimed' AND after.step_name = 'after'
     `.execute(db);

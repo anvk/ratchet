@@ -12,7 +12,11 @@ const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 }
 // would crash the whole process.
 pool.on("error", (err) => console.error("idle database connection error:", err.message));
 
-export const db = new Kysely<DB>({ dialect: new PostgresDialect({ pool }) });
+/** The Postgres schema the engine's tables and types live in. See schema.sql. */
+const SCHEMA = "ratchet";
+
+/** Every query built from this names its tables as ratchet.<table>. */
+export const db = new Kysely<DB>({ dialect: new PostgresDialect({ pool }) }).withSchema(SCHEMA);
 
 export type Tx = Transaction<DB>;
 
