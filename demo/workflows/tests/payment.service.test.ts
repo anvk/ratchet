@@ -16,7 +16,7 @@ import {
 const db = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const paymentIds: string[] = [];
 after(async () => {
-  await db.query("DELETE FROM ledger_entries WHERE payment_id = ANY($1)", [paymentIds]);
+  await db.query("DELETE FROM public.ledger_entries WHERE payment_id = ANY($1)", [paymentIds]);
   await db.end();
 });
 
@@ -35,7 +35,7 @@ const instant = (forceOutcome?: "clear" | "insufficient-funds" | "sanctions-matc
 const ledgerRows = async (paymentId: string) =>
   (
     await db.query<{ direction: string; amount_cents: string }>(
-      "SELECT direction, amount_cents FROM ledger_entries WHERE payment_id = $1 ORDER BY id",
+      "SELECT direction, amount_cents FROM public.ledger_entries WHERE payment_id = $1 ORDER BY id",
       [paymentId],
     )
   ).rows.map((r) => `${r.direction} ${r.amount_cents}`);

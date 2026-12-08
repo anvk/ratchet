@@ -6,7 +6,7 @@
 -- safe to repeat: steps can run more than once (a retry after a lost reply, a
 -- worker that lost its lease), and a second post must not charge twice.
 
-CREATE TABLE ledger_entries (
+CREATE TABLE public.ledger_entries (
   id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   payment_id   text   NOT NULL,
   account      text   NOT NULL,
