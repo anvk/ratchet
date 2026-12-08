@@ -94,7 +94,8 @@ async function executeStep({
   workerId: string;
   claim: Claim;
   running: RunningStep;
-  claimNext: boolean;
+  /** Whether to take the run's next step. Asked when the result is saved, not before the step runs. */
+  claimNext: () => boolean;
   defaults: StepDefaults;
   advance: AdvanceRun;
 }): Promise<Claim | null> {
@@ -173,7 +174,7 @@ async function executeStep({
   const { completed, next } = await store.completeStep({
     claim,
     output,
-    claimNext,
+    claimNext: claimNext(),
     defaults,
     advance,
   });
@@ -279,9 +280,11 @@ export async function runWorker({
         await wakeUp.wait(IDLE_LOOK_MS);
         continue;
       }
-      // Sticky workers keep going on the same run, unless they've been told to stop.
+      // Sticky workers keep going on the same run, unless they've been told to
+      // stop. That is asked when a step's result is saved, so a worker told to
+      // stop while its step runs doesn't take another.
+      const claimNext = () => claimOrder === "sticky" && !stopSignal.aborted;
       while (claim) {
-        const claimNext = claimOrder === "sticky" && !stopSignal.aborted;
         claim = await executeStep({
           registry,
           store,

@@ -230,7 +230,31 @@ test("a swept step can't be renewed or finished by the worker that lost it", asy
   );
 });
 
-// Last, because it leaves one worker fewer for the tests after it.
+// The last two each leave one worker fewer for the tests after them.
+test("a worker process sent SIGTERM finishes the step it is on, and leaves the run's next step to another", async () => {
+  const runId = await store.startRun({ definition: slow, input: { waitMs: 1200 } });
+  const running = await waitFor(async () => {
+    const work = await workStepIfAsked(runId);
+    return work?.status === "running" ? work : undefined;
+  });
+  signalWorker(running.worker_id!, "SIGTERM");
+  await waitForFinish([runId], 10_000);
+
+  const work = await workStep(runId);
+  assert.equal(work.status, "succeeded");
+  assert.equal(work.attempt, 1, "the step wasn't cut off and run again");
+  assert.equal(work.worker_id, running.worker_id);
+  assert.deepEqual(await eventsOf(runId, "step_lease_expired"), []);
+  const done = await db
+    .selectFrom("step_runs")
+    .select(["status", "worker_id"])
+    .where("run_id", "=", runId)
+    .where("name", "=", "done")
+    .executeTakeFirstOrThrow();
+  assert.equal(done.status, "succeeded");
+  assert.notEqual(done.worker_id, running.worker_id);
+});
+
 test("a step whose worker is killed goes to another worker", async () => {
   const runId = await store.startRun({ definition: slow, input: { waitMs: 30_000 } });
   const running = await waitFor(async () => {
