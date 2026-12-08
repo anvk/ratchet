@@ -1,5 +1,6 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { NonRetryableError, StepFailedError } from "./workflowEngine.errors.ts";
+import { errorMessage } from "./workflowEngine.utils.ts";
 import type {
   Asked,
   Decision,
@@ -250,7 +251,7 @@ export async function advance<Input>(request: ReplayRequest<Input>): Promise<Dec
     return {
       kind: "failed",
       reason: error instanceof NonRetryableError ? "non_retryable" : "workflow_error",
-      error: error instanceof Error ? error.message : String(error),
+      error: errorMessage(error),
     };
   }
 
