@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import type { ScheduleInfo } from "@ratchet/api/types";
 import { usePauseSchedule } from "../hooks/mutations/usePauseSchedule";
 import { useResumeSchedule } from "../hooks/mutations/useResumeSchedule";
@@ -11,7 +12,10 @@ import { Until } from "./Until";
 /** Shared by every table cell. */
 const CELL_CLASSES = "border-b border-line px-3.5 py-2.25 text-left";
 
-/** The workflows' schedules and when each next fires, with a button to pause or resume each. */
+/**
+ * The workflows' schedules and when each next fires, with a button to pause or
+ * resume each. A schedule that can't start its run says why.
+ */
 export function SchedulesPanel({ schedules }: { schedules: ScheduleInfo[] }) {
   const pause = usePauseSchedule();
   const resume = useResumeSchedule();
@@ -38,39 +42,54 @@ export function SchedulesPanel({ schedules }: { schedules: ScheduleInfo[] }) {
             const ref = { workflow: schedule.workflow, name: schedule.name };
             // A one-time schedule that has fired has no next run and nothing to pause.
             const done = schedule.cron === null && schedule.next_fire_at === null;
+            const key = `${schedule.workflow}/${schedule.name}`;
+            // A paused schedule isn't tried, so an error from before it was paused is old news.
+            const failing = schedule.last_error !== null && !schedule.paused_at;
             return (
-              <tr key={`${schedule.workflow}/${schedule.name}`} className="last:*:border-b-0">
-                <td className={CELL_CLASSES}>{schedule.workflow_title}</td>
-                <td className={CELL_CLASSES}>{schedule.name}</td>
-                <td className={`${CELL_CLASSES} font-mono text-[13px]`}>
-                  {schedule.cron ?? <span className="font-sans text-muted">once</span>}
-                </td>
-                <td className={CELL_CLASSES}>
-                  {schedule.paused_at ? (
-                    <Pill tone="amber">Paused</Pill>
-                  ) : done ? (
-                    <span className="text-muted">done</span>
-                  ) : (
-                    <Until at={schedule.next_fire_at} />
-                  )}
-                </td>
-                <td className={CELL_CLASSES}>
-                  <Age at={schedule.last_fired_at} />
-                </td>
-                <td className={`${CELL_CLASSES} text-right`}>
-                  {schedule.paused_at ? (
-                    <Button disabled={busy} onClick={() => resume.mutate(ref)}>
-                      Resume
-                    </Button>
-                  ) : (
-                    !done && (
-                      <Button disabled={busy} onClick={() => pause.mutate(ref)}>
-                        Pause
+              <Fragment key={key}>
+                <tr className={failing ? "*:border-b-0" : "last:*:border-b-0"}>
+                  <td className={CELL_CLASSES}>{schedule.workflow_title}</td>
+                  <td className={CELL_CLASSES}>{schedule.name}</td>
+                  <td className={`${CELL_CLASSES} font-mono text-[13px]`}>
+                    {schedule.cron ?? <span className="font-sans text-muted">once</span>}
+                  </td>
+                  <td className={CELL_CLASSES}>
+                    {schedule.paused_at ? (
+                      <Pill tone="amber">Paused</Pill>
+                    ) : failing ? (
+                      <Pill tone="red">Can't start</Pill>
+                    ) : done ? (
+                      <span className="text-muted">done</span>
+                    ) : (
+                      <Until at={schedule.next_fire_at} />
+                    )}
+                  </td>
+                  <td className={CELL_CLASSES}>
+                    <Age at={schedule.last_fired_at} />
+                  </td>
+                  <td className={`${CELL_CLASSES} text-right`}>
+                    {schedule.paused_at ? (
+                      <Button disabled={busy} onClick={() => resume.mutate(ref)}>
+                        Resume
                       </Button>
-                    )
-                  )}
-                </td>
-              </tr>
+                    ) : (
+                      !done && (
+                        <Button disabled={busy} onClick={() => pause.mutate(ref)}>
+                          Pause
+                        </Button>
+                      )
+                    )}
+                  </td>
+                </tr>
+                {failing && (
+                  <tr className="last:*:border-b-0">
+                    <td colSpan={6} className={`${CELL_CLASSES} pt-0 whitespace-normal text-red`}>
+                      Its last try at starting a run failed, and it is tried again every round:{" "}
+                      {schedule.last_error}
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             );
           })}
         </tbody>
