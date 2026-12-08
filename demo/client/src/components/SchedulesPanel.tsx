@@ -1,5 +1,5 @@
 import { Fragment } from "react";
-import type { ScheduleInfo } from "@ratchet/api/types";
+import type { ScheduleInfo, ScheduleRef } from "@ratchet/api/types";
 import { usePauseSchedule } from "../hooks/mutations/usePauseSchedule";
 import { useResumeSchedule } from "../hooks/mutations/useResumeSchedule";
 import { Age } from "./Age";
@@ -14,9 +14,20 @@ const CELL_CLASSES = "border-b border-line px-3.5 py-2.25 text-left";
 
 /**
  * The workflows' schedules and when each next fires, with a button to pause or
- * resume each. A schedule that can't start its run says why.
+ * resume each. A schedule that can't start its run says why. A schedule's name
+ * is a button that shows only the runs it started.
  */
-export function SchedulesPanel({ schedules }: { schedules: ScheduleInfo[] }) {
+export function SchedulesPanel({
+  schedules,
+  selected,
+  onSelect,
+}: {
+  schedules: ScheduleInfo[];
+  /** The schedule whose runs the list below is showing, if it is showing one's. */
+  selected: ScheduleRef | null;
+  /** Called with a schedule to show only its runs, and with null to show all runs again. */
+  onSelect: (schedule: ScheduleRef | null) => void;
+}) {
   const pause = usePauseSchedule();
   const resume = useResumeSchedule();
   const busy = pause.isPending || resume.isPending;
@@ -45,11 +56,25 @@ export function SchedulesPanel({ schedules }: { schedules: ScheduleInfo[] }) {
             const key = `${schedule.workflow}/${schedule.name}`;
             // A paused schedule isn't tried, so an error from before it was paused is old news.
             const failing = schedule.last_error !== null && !schedule.paused_at;
+            const isSelected =
+              selected?.workflow === schedule.workflow && selected.name === schedule.name;
             return (
               <Fragment key={key}>
                 <tr className={failing ? "*:border-b-0" : "last:*:border-b-0"}>
                   <td className={CELL_CLASSES}>{schedule.workflow_title}</td>
-                  <td className={CELL_CLASSES}>{schedule.name}</td>
+                  <td className={CELL_CLASSES}>
+                    <button
+                      type="button"
+                      className={`cursor-pointer text-blue hover:underline ${isSelected ? "font-semibold" : ""}`}
+                      aria-pressed={isSelected}
+                      title={
+                        isSelected ? "Show all runs" : "Show only the runs this schedule started"
+                      }
+                      onClick={() => onSelect(isSelected ? null : ref)}
+                    >
+                      {schedule.name}
+                    </button>
+                  </td>
                   <td className={`${CELL_CLASSES} font-mono text-[13px]`}>
                     {schedule.cron ?? <span className="font-sans text-muted">once</span>}
                   </td>

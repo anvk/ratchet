@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import type { ScheduleRef } from "@ratchet/api/types";
 import { WORKFLOW_RUN_STATUSES, type WorkflowRunStatus } from "@ratchet/engine/constants";
 import { useStartRuns } from "../hooks/mutations/useStartRuns";
 import { useRuns } from "../hooks/queries/useRuns";
@@ -10,6 +11,7 @@ import { Elapsed } from "../components/Elapsed";
 import { StatusBadge } from "../components/StatusBadge";
 import { FAILURE_REASON_LABELS, RUN_STATUS_LABELS } from "../constants/statuses";
 import { URLS } from "../urls";
+import { formatDuration, formatUtcMinute } from "../utils/format";
 import { Button } from "../components/Button";
 import { ErrorMessage } from "../components/ErrorMessage";
 import { SchedulesPanel } from "../components/SchedulesPanel";
@@ -29,22 +31,32 @@ export function RunsPage() {
   const requestedStatus = params.get("status") as WorkflowRunStatus | null;
   const tab: WorkflowRunStatus | "all" =
     requestedStatus && TABS.includes(requestedStatus) ? requestedStatus : "all";
+  // Together they name a schedule, and the list is then of the runs it started.
+  const scheduleWorkflow = params.get("workflow");
+  const scheduleName = params.get("schedule");
+  const schedule: ScheduleRef | null =
+    scheduleWorkflow && scheduleName ? { workflow: scheduleWorkflow, name: scheduleName } : null;
   const [cursors, setCursors] = useState<string[]>([]);
   const [workflowName, setWorkflowName] = useState<string | null>(null);
   const [presetIndex, setPresetIndex] = useState(0);
   const [runCount, setRunCount] = useState(1);
   const cursor = cursors.at(-1) ?? null;
 
-  const { data, error } = useRuns({ status: tab, cursor });
+  const { data, error } = useRuns({ status: tab, schedule, cursor });
   const { data: workflows } = useWorkflows();
   const { data: schedules } = useSchedules();
   const workflow = workflows?.find((w) => w.name === workflowName) ?? workflows?.[0];
   const start = useStartRuns();
 
-  function selectTab(next: WorkflowRunStatus | "all") {
+  /** Goes to the first page of a status's runs, of `of`'s runs if it names a schedule. */
+  function showRuns({ status, of }: { status: WorkflowRunStatus | "all"; of: ScheduleRef | null }) {
     setCursors([]);
-    navigate(URLS.runs.list({ status: next === "all" ? undefined : next }));
+    navigate(
+      URLS.runs.list({ status: status === "all" ? undefined : status, schedule: of ?? undefined }),
+    );
   }
+
+  const selectTab = (next: WorkflowRunStatus | "all") => showRuns({ status: next, of: schedule });
 
   function startRuns() {
     if (!workflow) return;
@@ -55,7 +67,7 @@ export function RunsPage() {
         // One run opens its page. Several stay on the list, so they can be watched together.
         onSuccess: (runs) => {
           if (runs.length === 1) navigate(URLS.runs.details({ id: runs[0].id }));
-          else selectTab("all");
+          else showRuns({ status: "all", of: null });
         },
       },
     );
@@ -138,7 +150,20 @@ export function RunsPage() {
         </ErrorMessage>
       )}
 
-      {schedules && schedules.length > 0 && <SchedulesPanel schedules={schedules} />}
+      {schedules && schedules.length > 0 && (
+        <SchedulesPanel
+          schedules={schedules}
+          selected={schedule}
+          onSelect={(of) => showRuns({ status: "all", of })}
+        />
+      )}
+
+      {schedule && (
+        <p className="mt-5 -mb-2 text-muted">
+          Runs started by the schedule <span className="font-medium text-ink">{schedule.name}</span>
+          . <Button onClick={() => showRuns({ status: tab, of: null })}>Show all runs</Button>
+        </p>
+      )}
 
       <div className="mt-5 mb-3 flex gap-1 overflow-x-auto" role="tablist">
         <Button
@@ -169,7 +194,16 @@ export function RunsPage() {
           <thead className="text-xs/normal text-muted [&_th]:font-medium">
             <tr>
               <th className={CELL_CLASSES}>Run</th>
-              <th className={CELL_CLASSES}>Workflow</th>
+              {schedule ? (
+                <>
+                  <th className={CELL_CLASSES}>
+                    Due <span className="font-normal">(UTC)</span>
+                  </th>
+                  <th className={CELL_CLASSES}>Started after</th>
+                </>
+              ) : (
+                <th className={CELL_CLASSES}>Workflow</th>
+              )}
               <th className={CELL_CLASSES}>Status</th>
               <th className={CELL_CLASSES}>Progress</th>
               <th className={CELL_CLASSES}>Created</th>
@@ -192,7 +226,19 @@ export function RunsPage() {
                     {run.id.slice(0, 8)}
                   </Link>
                 </td>
-                <td className={CELL_CLASSES}>{run.workflow_title}</td>
+                {schedule ? (
+                  <>
+                    <td className={`${CELL_CLASSES} font-mono text-[13px]`}>
+                      {formatUtcMinute(run.scheduled_for)}
+                    </td>
+                    {/* How long after its tick the run was created: `now` is unused for an interval that has ended. */}
+                    <td className={`${CELL_CLASSES} font-mono text-[13px]`}>
+                      {formatDuration({ start: run.scheduled_for, end: run.created_at, now: 0 })}
+                    </td>
+                  </>
+                ) : (
+                  <td className={CELL_CLASSES}>{run.workflow_title}</td>
+                )}
                 <td className={CELL_CLASSES}>
                   <StatusBadge status={run.status} />
                   {run.failure_reason && (
@@ -216,7 +262,9 @@ export function RunsPage() {
         </table>
         {data?.runs.length === 0 && (
           <p className="p-8 text-center text-muted">
-            No runs here yet. Choose a workflow and press Start run.
+            {schedule
+              ? "This schedule has started no runs here."
+              : "No runs here yet. Choose a workflow and press Start run."}
           </p>
         )}
       </div>

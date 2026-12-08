@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatAge, formatDuration, formatUntil } from "../src/utils/format.ts";
+import { formatAge, formatDuration, formatUntil, formatUtcMinute } from "../src/utils/format.ts";
 
 const NOW = Date.parse("2026-11-10T12:00:00.000Z");
 
@@ -80,4 +80,15 @@ test("formatUntil picks the largest whole unit", () => {
 test("formatUntil shows now once the time has passed or is this second", () => {
   assert.equal(formatUntil({ at: untilNow(0), now: NOW }), "now");
   assert.equal(formatUntil({ at: ago(30), now: NOW }), "now");
+});
+
+test("formatUtcMinute shows the day and the time to the minute, in UTC", () => {
+  assert.equal(formatUtcMinute("2026-12-07T04:00:00.000Z"), "7 Dec 04:00");
+  assert.equal(formatUtcMinute("2026-01-31T23:59:59.000Z"), "31 Jan 23:59");
+  // Written in another time zone, shown in UTC.
+  assert.equal(formatUtcMinute("2026-03-01T01:05:00+02:00"), "28 Feb 23:05");
+});
+
+test("formatUtcMinute shows a dash for a run no schedule started", () => {
+  assert.equal(formatUtcMinute(null), "–");
 });

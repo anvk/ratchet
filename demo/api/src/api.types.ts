@@ -109,13 +109,15 @@ export interface RunSummary {
 }
 
 /**
- * `GET /runs?status=&cursor=&limit=`, newest first. Pass `next_cursor` back as
- * `cursor` for the next page. `limit` is 1 to 200, default 50.
+ * `GET /runs?status=&workflow=&schedule=&cursor=&limit=`, newest first. Pass
+ * `next_cursor` back as `cursor` for the next page. `limit` is 1 to 200,
+ * default 50. `workflow` and `schedule` go together and name a schedule: the
+ * runs and the counts are then only of the runs that schedule started.
  */
 export interface RunsResponse {
   runs: RunSummary[];
   next_cursor: string | null;
-  /** Runs of each status, across all pages. */
+  /** Runs of each status, across all pages, of the schedule if one was named. */
   counts: Record<WorkflowRunStatus, number>;
 }
 

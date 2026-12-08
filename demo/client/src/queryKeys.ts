@@ -1,3 +1,4 @@
+import type { ScheduleRef } from "@ratchet/api/types";
 import type { WorkflowRunStatus } from "@ratchet/engine/constants";
 
 /**
@@ -10,9 +11,15 @@ export const QUERY_KEYS = {
     /** Prefix of every page of the runs list, for invalidating them all. */
     lists: () => ["runs", "list"],
     /** One page of the runs list. */
-    list: (params: { status: WorkflowRunStatus | "all"; cursor: string | null }) => [
+    list: (params: {
+      status: WorkflowRunStatus | "all";
+      schedule: ScheduleRef | null;
+      cursor: string | null;
+    }) => [
       ...QUERY_KEYS.runs.lists(),
       params.status,
+      params.schedule?.workflow ?? null,
+      params.schedule?.name ?? null,
       params.cursor,
     ],
     /** One run with its steps. */

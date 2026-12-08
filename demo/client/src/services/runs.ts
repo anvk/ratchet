@@ -8,10 +8,18 @@ export class Runs {
 
   /**
    * GET /runs: one page of runs, newest first, with how many runs there are of
-   * each status. `status` narrows it to one status. Pass a page's `next_cursor`
+   * each status. `status` narrows it to one status, and `workflow` with
+   * `schedule` to the runs that schedule started. Pass a page's `next_cursor`
    * as `cursor` to get the next page.
    */
-  list(params: { status?: WorkflowRunStatus; cursor?: string } = {}) {
+  list(
+    params: {
+      status?: WorkflowRunStatus;
+      workflow?: string;
+      schedule?: string;
+      cursor?: string;
+    } = {},
+  ) {
     return this.client.get<RunsResponse>("/runs", params);
   }
 
