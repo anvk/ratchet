@@ -3,6 +3,7 @@ packages:
   - demo/api
   - demo/workflows
   - demo/client
+  - howTo
 
 allowBuilds:
   esbuild: true

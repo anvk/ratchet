@@ -14,7 +14,11 @@ pnpm dev
 and the dashboard. Open the demo's dashboard at <http://localhost:5173>, pick a
 workflow and press **Start run**.
 
-How the engine works is explained in
+The how-to pages are at <https://anvk.github.io/ratchet/>: running the demo,
+writing a first workflow, how the engine works and what it guarantees. To read
+them locally, run `pnpm howto` and open <http://localhost:5180/ratchet/>.
+
+How the engine works is also in
 [`docs/how-the-engine-works.md`](docs/how-the-engine-works.md).
 
 ```sh
@@ -40,6 +44,7 @@ running; none of it is needed to use the engine.
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `workflowEngine/` | Replaying workflow functions, workers, the orchestrator, leases, retries, the registry, and the `WorkflowStore` and `MessageBroker` interfaces, with Postgres in `src/stores/postgres/` and `src/messageBrokers/postgres/`. What it promises is in `guarantees.md` |
 | `docs/`           | `how-the-engine-works.md`, a walkthrough of how the engine works, for newcomers. `old/` holds its earlier versions                                                                                                                                                 |
+| `howTo/`          | The how-to pages, built into a static site, and the runnable code they show in `samples/`                                                                                                                                                                          |
 
 **Demo only**
 
