@@ -1,0 +1,21 @@
+{
+  "name": "@ratchet/how-to",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev --port 5180",
+    "build": "vitepress build",
+    "preview": "vitepress preview",
+    "typecheck": "tsc --noEmit",
+    "first:orchestrator": "tsx --env-file=../.env samples/firstWorkflow/orchestrator.ts",
+    "first:worker": "tsx --env-file=../.env samples/firstWorkflow/worker.ts",
+    "first:start": "tsx --env-file=../.env samples/firstWorkflow/start.ts"
+  },
+  "dependencies": {
+    "@ratchet/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "vitepress": "^1.6.4"
+  }
+}
