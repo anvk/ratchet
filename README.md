@@ -9,18 +9,38 @@ carries on after a crash.
 ```ts
 import { defineWorkflow } from "@ratchet/engine";
 
-export default defineWorkflow<{ name: string }>({
-  name: "welcome",
+export interface PaymentInput {
+  from: string;
+  to: string;
+  amountCents: number;
+}
+
+export default defineWorkflow<PaymentInput>({
+  name: "payment",
   version: "1",
+  // Payments from one account take turns.
+  concurrency: { key: (input) => `account:${input.from}`, limit: 1 },
   async run(ctx) {
-    const greeting = await ctx.step("write-greeting", () => `Hello, ${ctx.input.name}!`);
+    const payment = ctx.input;
 
     // A step that throws is tried again. One that has finished never runs again.
-    const sentAt = await ctx.step("send-greeting", (step) =>
-      sendEmail({ text: greeting, key: step.idempotencyKey }),
-    );
+    await ctx.step("validate-account", () => validateAccount(payment));
 
-    return { greeting, sentAt };
+    // Neither check needs the other's answer, so two workers can run them
+    // side by side.
+    const [risk] = await Promise.all([
+      ctx.step("score-risk", () => scoreRisk(payment)),
+      // A flaky vendor gets more tries, and a time limit for each.
+      ctx.step("screen-sanctions", () => screenSanctions(payment), {
+        maxAttempts: 4,
+        timeoutMs: 6_000,
+      }),
+    ]);
+
+    // The key is the same on every attempt, so a retry can't post twice.
+    await ctx.step("post-ledger", (step) => postLedger({ ...payment, key: step.idempotencyKey }));
+
+    return { risk: risk.score };
   },
 });
 ```
