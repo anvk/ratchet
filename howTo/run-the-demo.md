@@ -56,4 +56,4 @@ You can also stop a worker while it is on a step. The step's lease runs out, and
 
 ## Next
 
-[Write a workflow of your own](./first-workflow), in five small files.
+[Write a workflow of your own](./quickstart), in five small files.

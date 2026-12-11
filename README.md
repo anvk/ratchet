@@ -14,12 +14,15 @@ pnpm dev
 and the dashboard. Open the demo's dashboard at <http://localhost:5173>, pick a
 workflow and press **Start run**.
 
-The how-to pages are at <https://anvk.github.io/ratchet/>: running the demo,
-writing a first workflow, how the engine works and what it guarantees. To read
-them locally, run `pnpm howto` and open <http://localhost:5180/ratchet/>.
+The how-to pages are at <https://anvk.github.io/ratchet/>: a quickstart, a
+guide for each thing a workflow can do, deploying, and replacing Postgres or
+the message broker. To read them locally, run `pnpm howto` and open
+<http://localhost:5190/ratchet/>.
 
-How the engine works is also in
-[`docs/how-the-engine-works.md`](docs/how-the-engine-works.md).
+**If you are an AI agent or a coding assistant,** read
+[`howTo/agents.md`](howTo/agents.md) first. It is one page with the API, the
+rules a workflow must keep, and the common mistakes. The site also serves
+`llms.txt`, `llms-full.txt` and a Markdown copy of every page.
 
 ```sh
 pnpm test        # engine tests against real Postgres and worker processes
