@@ -1,9 +1,5 @@
 # ratchet
 
-A workflow engine for TypeScript and Postgres. You write a workflow as an async
-function. The engine saves each step's result, retries a step that fails, and
-carries on after a crash.
-
 **Documentation: <https://anvk.github.io/ratchet/>**
 
 ```ts
