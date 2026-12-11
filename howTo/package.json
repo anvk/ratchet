@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vitepress dev --port 5180",
+    "dev": "vitepress dev --port 5190",
     "build": "vitepress build",
     "preview": "vitepress preview",
     "typecheck": "tsc --noEmit",
@@ -16,6 +16,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "vitepress": "^1.6.4"
+    "vitepress": "^1.6.4",
+    "vitepress-plugin-llms": "1.15.0"
   }
 }

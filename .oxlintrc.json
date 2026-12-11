@@ -8,7 +8,12 @@
     "typeAware": true
   },
   "rules": {
-    "no-unused-vars": ["error", { "ignoreRestSiblings": true }],
+    "no-unused-vars": [
+      "error",
+      {
+        "ignoreRestSiblings": true
+      }
+    ],
     "typescript/no-floating-promises": "error",
     "typescript/no-misused-promises": "error",
     "typescript/await-thenable": "error"
@@ -21,5 +26,5 @@
       }
     }
   ],
-  "ignorePatterns": ["**/*.gen.ts", "**/dist/**"]
+  "ignorePatterns": ["**/*.gen.ts", "**/.vitepress/cache/**", "**/.vitepress/dist/**", "**/dist/**"]
 }

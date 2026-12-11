@@ -1,4 +1,4 @@
-# Your first workflow
+# Quickstart
 
 You will write a small workflow, run it with one worker and one orchestrator, and read its result back. It takes about ten minutes.
 
@@ -105,5 +105,7 @@ Running the function again from the top is how a run survives a crash: everythin
 
 ## Next
 
-- [How the engine works](../how-it-works), from the ground up.
-- [What the engine guarantees](../reference/guarantees), and what it doesn't handle.
+- [How ratchet works](./how-ratchet-works): the ideas behind what you just ran.
+- [Workflows and steps](./guides/workflows): the rules a workflow's code must keep.
+- [Retries](./guides/retries), [signals](./guides/signals) and [schedules](./guides/schedules): what else a workflow can do.
+- [Deploy](./deploy): running this for real.
