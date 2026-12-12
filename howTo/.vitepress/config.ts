@@ -62,7 +62,7 @@ export default defineConfig({
       {
         text: "Replace the parts",
         items: [
-          { text: "Replace Postgres", link: "/extend/store" },
+          { text: "Replace the store", link: "/extend/store" },
           { text: "Replace the message broker", link: "/extend/message-broker" },
         ],
       },

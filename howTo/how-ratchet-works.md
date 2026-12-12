@@ -8,7 +8,7 @@ Go to the [Quickstart](./quickstart) and come back here afterwards.
 
 ## What is ratchet?
 
-ratchet is a workflow engine for TypeScript that keeps its state in Postgres. You write a workflow as an ordinary async function. The engine saves the result of each piece of work the function does, so the function can stop at any point and carry on later, on any machine, from where it was.
+ratchet is a workflow engine for TypeScript. You write a workflow as an ordinary async function. The engine saves the result of each piece of work the function does, so the function can stop at any point and carry on later, on any machine, from where it was.
 
 That gives a workflow three things a plain function doesn't have:
 
@@ -68,13 +68,13 @@ A step belongs to the worker that took it for a limited time. While the step run
 
 ```
    your API ── startRun ──▶ ┌──────────┐ ◀── claims steps, saves results ── workers
-                            │ Postgres │
+                            │  store   │
    orchestrator ──────────▶ └──────────┘
    recovers lost steps, starts scheduled runs,
    and tells workers there is work
 ```
 
-The processes share nothing but the database. Any of them can stop and start again without losing a run.
+The processes share nothing but the store and the message broker. Any of them can stop and start again without losing a run.
 
 ## Go deeper
 

@@ -1,4 +1,4 @@
-# Replace Postgres
+# Replace the store
 
 The engine doesn't talk to Postgres. It talks to a **store**: an object with twenty methods, described by the `WorkflowStore` interface. The Postgres store is one implementation. This page is about writing another, for a different database.
 
