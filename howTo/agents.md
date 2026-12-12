@@ -14,7 +14,7 @@ In the repository, the same pages are Markdown files in `howTo/`, and the code t
 
 ## What ratchet is
 
-A workflow engine for TypeScript with its state in Postgres. A workflow is an async function. The engine saves each step's result and replays the function from the top to carry on, so a run survives crashes, can wait without holding a process, and retries failed steps.
+A workflow engine for TypeScript. Its state is kept by a store; the one it comes with uses Postgres. A workflow is an async function. The engine saves each step's result and replays the function from the top to carry on, so a run survives crashes, can wait without holding a process, and retries failed steps.
 
 ## Where things are in the repository
 
@@ -146,5 +146,5 @@ Breaking these produces runs that fail or, worse, behave differently on replay.
 - [Workflows and steps](./guides/workflows), [Retries](./guides/retries), [Leases and time limits](./guides/leases), [Sleeps](./guides/sleeps), [Signals](./guides/signals), [Concurrency groups](./guides/concurrency).
 - [Start and read runs](./guides/runs), [Cancel and resume](./guides/cancel), [Schedules](./guides/schedules), [Delete old runs](./guides/retention).
 - [Deploy](./deploy), [Change a workflow that has runs in progress](./change-a-workflow) and [Settings](./reference/settings).
-- [Replace Postgres](./extend/store) and [Replace the message broker](./extend/message-broker).
+- [Replace the store](./extend/store) and [Replace the message broker](./extend/message-broker).
 - [Guarantees and limitations](./reference/guarantees).

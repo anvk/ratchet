@@ -4,18 +4,18 @@ What to run, how many of each, and how to release changes without losing a run.
 
 ## What you deploy
 
-| Piece                | How many            | What it does                                                                        |
-| -------------------- | ------------------- | ----------------------------------------------------------------------------------- |
-| Postgres             | One database        | Holds every run, step, signal and schedule                                          |
-| Orchestrator         | One or more         | Tells workers there is work, recovers lost steps, starts scheduled runs             |
-| Workers              | As many as you need | Run your workflows' code                                                            |
-| Whatever starts runs | Your API, a script  | Calls `engine.startRun`, `sendSignal` and the rest. Runs none of your workflow code |
+| Piece                | How many            | What it does                                                                               |
+| -------------------- | ------------------- | ------------------------------------------------------------------------------------------ |
+| The store            | One database        | Holds every run, step, signal and schedule. Postgres, with the store the engine comes with |
+| Orchestrator         | One or more         | Tells workers there is work, recovers lost steps, starts scheduled runs                    |
+| Workers              | As many as you need | Run your workflows' code                                                                   |
+| Whatever starts runs | Your API, a script  | Calls `engine.startRun`, `sendSignal` and the rest. Runs none of your workflow code        |
 
-The processes share nothing but the database. Each can run on its own machine or in its own container, and any of them can restart without losing a run.
+The processes share nothing but the store and the message broker. Each can run on its own machine or in its own container, and any of them can restart without losing a run.
 
 ## 1. Set up the database
 
-The engine needs Postgres and one environment variable in every process:
+This page uses the Postgres store and message broker that come with the engine. They need Postgres, and one environment variable in every process:
 
 ```sh
 DATABASE_URL=postgres://user:password@host:5432/database
