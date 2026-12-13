@@ -3,7 +3,7 @@ layout: home
 
 hero:
   name: ratchet
-  text: Workflows as functions, on Postgres
+  text: Workflows as functions
   tagline: Write a workflow as an async function. The engine saves each step's result, retries a step that fails, and carries on after a crash.
   actions:
     - theme: brand
@@ -27,7 +27,7 @@ features:
     details: Which processes to run, how many of each, how to stop them, and how to release a new version.
     link: /deploy
   - title: Replace the parts
-    details: Use another database in place of Postgres, or another way to carry messages to workers.
+    details: Write your own store or message broker. The engine comes with a Postgres implementation of each.
     link: /extend/store
   - title: Reference
     details: Every setting, what the engine guarantees, what it doesn't handle, and a part-by-part walkthrough.

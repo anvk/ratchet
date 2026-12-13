@@ -6,7 +6,7 @@ The finished code is in [`howTo/samples/firstWorkflow/`](https://github.com/anvk
 
 ## Before you start
 
-You need Postgres running with the engine's tables in it. From the repository's root:
+The quickstart uses the Postgres store and message broker that come with the engine. So you need Postgres running, with the engine's tables in it. From the repository's root:
 
 ```sh
 cp .env.example .env
@@ -29,7 +29,7 @@ The engine saves each step's result. A step that has finished never runs again, 
 
 ## 2. Create the engine
 
-An engine pairs your workflows with a store, which keeps their state in Postgres, and a message broker, which tells workers when there is work. Every process imports this one file, so they all agree on the workflows and settings.
+An engine pairs your workflows with a store, which keeps their state, and a message broker, which tells workers when there is work. Every process imports this one file, so they all agree on the workflows and settings.
 
 <<< @/samples/firstWorkflow/engine.ts
 
@@ -89,18 +89,18 @@ send-greeting succeeded
 
 ## What just happened
 
-1. `startRun` saved a run in Postgres.
+1. `startRun` saved a run in the store.
 2. The orchestrator told the worker there was work.
 3. The worker ran your function. It asked for `write-greeting`, so the worker ran that step and saved its result.
 4. The worker ran your function again from the top. This time `write-greeting` came back from what was saved, and the function went on to ask for `send-greeting`.
 5. `send-greeting` threw, so the engine waited about a second and tried it again. `write-greeting` did not run a second time.
 6. The function returned, and what it returned became the run's output.
 
-Running the function again from the top is how a run survives a crash: everything it needs is in Postgres, not in a process's memory.
+Running the function again from the top is how a run survives a crash: everything it needs is in the store, not in a process's memory.
 
 ## Try this
 
-- **Stop the worker** with Ctrl+C, start a run, then start the worker again. The run waits in Postgres and finishes once a worker is back.
+- **Stop the worker** with Ctrl+C, start a run, then start the worker again. The run waits in the store and finishes once a worker is back.
 - **Start a second worker** in another terminal and start several runs. The two workers share the steps, and no step is taken twice.
 
 ## Next

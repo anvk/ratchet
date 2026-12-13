@@ -85,7 +85,7 @@ If you do step 2 before step 1, nothing is lost. The new runs wait as `queued` u
 
 ## Check that no old runs are left
 
-The engine has no call that lists runs by version. Ask the database:
+The engine has no call that lists runs by version. With the Postgres store, ask the database:
 
 ```sql
 SELECT w.name, w.version, r.status, count(*)
